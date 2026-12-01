@@ -37,4 +37,5 @@ python3 tests/ch17_regressions.py ./main  # 第十七章 void、void 指標與 s
 | 第十五章 | [Arrays and Pointer Arithmetic](docs/ch15-arrays-and-pointer-arithmetic.md) |
 | 第十六章 | [Characters and Strings](docs/ch16-characters-and-strings.md) |
 | 第十七章 | [Supporting Dynamic Memory Allocation](docs/ch17-supporting-dynamic-memory-allocation.md) |
+| 第十八章 | [Structures](docs/ch18-structures.md) |
 | 附錄 A | [Debugging Assembly Code with GDB or LLDB](docs/appA-debugging-with-gdb-lldb.md) |
