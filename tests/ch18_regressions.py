@@ -307,6 +307,12 @@ class Chapter18(unittest.TestCase):
             }
         """)
 
+    def test_self_including_file_fails_cleanly(self):
+        path = self.write('self.c', '#include "self.c"\nint main(void) { return 0; }\n')
+        result = self.run_lemon('--lex', path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Lexer Error: #include nested too deeply', result.stderr)
+
     def test_dot_followed_by_digits_is_a_bad_constant(self):
         self.rejects('struct s { int a; }; int main(void) { struct s x; return x.100u; }', 'Lexer Error:', '--lex')
 

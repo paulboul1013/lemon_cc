@@ -150,6 +150,7 @@ MemberEntry *member_find(StructEntry *entry,const char *name){
     return NULL;
 }
 
+//also the one rejection of an incomplete structure in an expression
 static StructEntry *complete_struct_entry(Type *t){
     StructEntry *entry=type_table_find(t->tag);
     if (!entry){ fprintf(stderr,"Type Error: invalid use of incomplete structure type\n"); exit(1); }
@@ -1536,6 +1537,8 @@ static void lex_source(const char *input,const char *path){
 }
 
 static void lex_include(const char *directive,const char *including_path){
+    //a file that includes itself would otherwise recurse until the stack overflows
+    static int depth=0;
     const char *p=directive+1;
     while (*p==' ' || *p=='\t') p++;
     if (strncmp(p,"include",7)!=0) return;
@@ -1556,7 +1559,9 @@ static void lex_include(const char *directive,const char *including_path){
 
     char *text=read_file(path);
     if (!text){ fprintf(stderr,"Lexer Error: cannot open include file %s\n",path); exit(1); }
+    if (++depth>200){ fprintf(stderr,"Lexer Error: #include nested too deeply\n"); exit(1); }
     lex_source(text,path);
+    depth--;
 }
 
 void lex(const char *input,const char *path){
@@ -2727,9 +2732,8 @@ void typecheck_and_convert(Exp **slot,Symbol **symbols){
         Exp *decay=make_addr_of_exp(*slot);
         decay->exp_type=make_pointer_type((*slot)->exp_type->referenced);
         *slot=decay;
-    }else if ((*slot)->exp_type->kind==TYPE_STRUCTURE && !is_complete((*slot)->exp_type)){
-        fprintf(stderr,"Type Error: invalid use of incomplete structure type\n");
-        exit(1);
+    }else if ((*slot)->exp_type->kind==TYPE_STRUCTURE){
+        complete_struct_entry((*slot)->exp_type);
     }
 }
 void typecheck_for_init(ForInit *init,Symbol **symbols);
@@ -5216,8 +5220,11 @@ static AsmOperand aggregate_operand(TackyVal *v){
     return as_pseudo_mem(v->var_name,0);
 }
 
-static int is_structure_val(TackyVal *v,Symbol *symbols){
-    return v->type==TACKY_VAL_VAR && tacky_val_type(v,symbols)->kind==TYPE_STRUCTURE;
+//bytes to copy for a structure value, 0 for a scalar that moves with one mov
+static int structure_size(TackyVal *v,Symbol *symbols){
+    if (v->type!=TACKY_VAL_VAR) return 0;
+    Type *t=tacky_val_type(v,symbols);
+    return t->kind==TYPE_STRUCTURE ? type_size(t) : 0;
 }
 
 //8-, 4- and 1-byte moves; the fix-up pass routes memory-to-memory moves through R10
@@ -5303,6 +5310,15 @@ static int returns_in_memory(Type *ret){
     return ret->kind==TYPE_STRUCTURE && classify_structure(ret)->in_memory;
 }
 
+//hand each eightbyte of a register-class structure to the integer or the SSE list
+static void distribute_eightbytes(StructEntry *entry,AsmOperand base,TypedOperand *ints,int *int_count,AsmOperand *doubles,int *double_count){
+    for (int k=0;k<entry->class_count;k++){
+        TypedOperand piece=eightbyte_operand(base,k,entry->size);
+        if (entry->classes[k]==CLASS_SSE) doubles[(*double_count)++]=piece.operand;
+        else ints[(*int_count)++]=piece;
+    }
+}
+
 //split arguments (or parameters) into those passed in integer registers, XMM registers and on the stack
 static ClassifiedArgs classify_parameters(TackyVal **values,int count,int return_in_memory,Symbol *symbols){
     ClassifiedArgs c={0};
@@ -5329,11 +5345,7 @@ static ClassifiedArgs classify_parameters(TackyVal **values,int count,int return
                 if (entry->classes[k]==CLASS_SSE) doubles++; else ints++;
             }
             if (!entry->in_memory && c.int_count+ints<=int_registers && c.double_count+doubles<=8){
-                for (int k=0;k<entry->class_count;k++){
-                    TypedOperand piece=eightbyte_operand(base,k,entry->size);
-                    if (entry->classes[k]==CLASS_SSE) c.double_args[c.double_count++]=piece.operand;
-                    else c.int_args[c.int_count++]=piece;
-                }
+                distribute_eightbytes(entry,base,c.int_args,&c.int_count,c.double_args,&c.double_count);
             }else{
                 for (int k=0;k<eightbytes;k++) c.stack_args[c.stack_count++]=eightbyte_operand(base,k,entry->size);
             }
@@ -5375,12 +5387,7 @@ static ClassifiedReturn classify_return_value(TackyVal *retval,Symbol *symbols){
         r.in_memory=1;
         return r;
     }
-    AsmOperand base=aggregate_operand(retval);
-    for (int k=0;k<entry->class_count;k++){
-        TypedOperand piece=eightbyte_operand(base,k,entry->size);
-        if (entry->classes[k]==CLASS_SSE) r.doubles[r.double_count++]=piece.operand;
-        else r.ints[r.int_count++]=piece;
-    }
+    distribute_eightbytes(entry,aggregate_operand(retval),r.ints,&r.int_count,r.doubles,&r.double_count);
     return r;
 }
 
@@ -5577,9 +5584,8 @@ static void convert_return(TackyVal *val,AsmInst **head,Symbol *symbols){
     if (current_return_in_memory){
         //the ABI hands the address back in RAX, also when the function falls off its end
         append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_memory(REG_BP,-8),as_reg(REG_AX),NULL);
-        if (val && is_structure_val(val,symbols)){
-            copy_bytes(head,aggregate_operand(val),as_memory(REG_AX,0),type_size(tacky_val_type(val,symbols)));
-        }
+        int size=val ? structure_size(val,symbols) : 0;
+        if (size) copy_bytes(head,aggregate_operand(val),as_memory(REG_AX,0),size);
     }else if (val){
         ClassifiedReturn ret=classify_return_value(val,symbols);
         for (int i=0;i<ret.int_count;i++) move_to_reg(head,ret.ints[i],INT_RETURN_REGISTERS[i]);
@@ -5610,13 +5616,12 @@ static void convert_tacky_instruction(
             append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
             break;
 
-        case TACKY_INST_COPY:
-            if (is_structure_val(curr->src,symbols)){
-                copy_bytes(head,aggregate_operand(curr->src),aggregate_operand(curr->dst),type_size(tacky_val_type(curr->src,symbols)));
-                break;
-            }
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
+        case TACKY_INST_COPY: {
+            int size=structure_size(curr->src,symbols);
+            if (size) copy_bytes(head,aggregate_operand(curr->src),aggregate_operand(curr->dst),size);
+            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
             break;
+        }
 
         case TACKY_INST_JUMP:
             append_asm(head,AS_JMP,0,0,0,NO_OPERAND,NO_OPERAND,curr->label_name);
@@ -5744,23 +5749,21 @@ static void convert_tacky_instruction(
             break;
 
         //AX holds the pointer: fix-up rewrites these moves with R10, R11 and XMM14
-        case TACKY_INST_LOAD:
+        case TACKY_INST_LOAD: {
             append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
-            if (is_structure_val(curr->dst,symbols)){
-                copy_bytes(head,as_memory(REG_AX,0),aggregate_operand(curr->dst),type_size(tacky_val_type(curr->dst,symbols)));
-                break;
-            }
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_memory(REG_AX,0),convert_tacky_val(curr->dst),NULL);
+            int size=structure_size(curr->dst,symbols);
+            if (size) copy_bytes(head,as_memory(REG_AX,0),aggregate_operand(curr->dst),size);
+            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_memory(REG_AX,0),convert_tacky_val(curr->dst),NULL);
             break;
+        }
 
-        case TACKY_INST_STORE:
+        case TACKY_INST_STORE: {
             append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->dst),as_reg(REG_AX),NULL);
-            if (is_structure_val(curr->src,symbols)){
-                copy_bytes(head,aggregate_operand(curr->src),as_memory(REG_AX,0),type_size(tacky_val_type(curr->src,symbols)));
-                break;
-            }
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),as_memory(REG_AX,0),NULL);
+            int size=structure_size(curr->src,symbols);
+            if (size) copy_bytes(head,aggregate_operand(curr->src),as_memory(REG_AX,0),size);
+            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),as_memory(REG_AX,0),NULL);
             break;
+        }
 
         case TACKY_INST_ADD_PTR: {
             append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
@@ -5781,20 +5784,16 @@ static void convert_tacky_instruction(
         }
         case TACKY_INST_COPY_TO_OFFSET: {
             AsmOperand dst=as_pseudo_mem(curr->dst->var_name,curr->offset);
-            if (is_structure_val(curr->src,symbols)){
-                copy_bytes(head,aggregate_operand(curr->src),dst,type_size(tacky_val_type(curr->src,symbols)));
-                break;
-            }
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),dst,NULL);
+            int size=structure_size(curr->src,symbols);
+            if (size) copy_bytes(head,aggregate_operand(curr->src),dst,size);
+            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),dst,NULL);
             break;
         }
         case TACKY_INST_COPY_FROM_OFFSET: {
             AsmOperand src=as_pseudo_mem(curr->src->var_name,curr->offset);
-            if (is_structure_val(curr->dst,symbols)){
-                copy_bytes(head,src,aggregate_operand(curr->dst),type_size(tacky_val_type(curr->dst,symbols)));
-                break;
-            }
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,src,convert_tacky_val(curr->dst),NULL);
+            int size=structure_size(curr->dst,symbols);
+            if (size) copy_bytes(head,src,aggregate_operand(curr->dst),size);
+            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,src,convert_tacky_val(curr->dst),NULL);
             break;
         }
         case TACKY_INST_GET_ADDRESS:
@@ -5879,15 +5878,15 @@ static AsmSymbol *build_backend_symbols(Symbol *symbols){
             asm_entry->return_on_stack=is_complete(ret) && returns_in_memory(ret);
         }else{
             asm_entry->kind=ASM_SYMBOL_OBJ;
+            int aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
             if (entry->attr_type==SYMBOL_ATTR_STATIC && entry->init.type==INITIAL_NONE){
                 asm_entry->asm_type=ASM_LONGWORD; asm_entry->alignment=1;
             }else{
-                int aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
                 asm_entry->asm_type=aggregate ? ASM_LONGWORD : type_to_asm_type(entry->type);
                 asm_entry->byte_size=type_size(entry->type);
                 asm_entry->alignment=variable_alignment(entry->type);
             }
-            asm_entry->is_aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
+            asm_entry->is_aggregate=aggregate;
             asm_entry->is_static=(entry->attr_type==SYMBOL_ATTR_STATIC || entry->attr_type==SYMBOL_ATTR_CONSTANT);
             asm_entry->is_constant=entry->attr_type==SYMBOL_ATTR_CONSTANT;
         }
