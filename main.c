@@ -77,6 +77,10 @@ typedef  enum{
     TOK_LSHIFT_ASSIGN, // <<=
     TOK_RSHIFT_ASSIGN, // >>=
 
+    TOK_STRUCT,
+    TOK_UNION,
+    TOK_DOT, // .
+    TOK_ARROW, // ->
 }TokenType;
 
 typedef struct {
@@ -94,7 +98,8 @@ typedef enum {
     TYPE_VOID,
     TYPE_POINTER,
     TYPE_ARRAY,
-    TYPE_FUNCTION
+    TYPE_FUNCTION,
+    TYPE_STRUCTURE //struct or union, identified by its tag
 } TypeKind;
 
 typedef struct Type {
@@ -104,7 +109,52 @@ typedef struct Type {
     struct Type *ret;
     struct Type *referenced; //pointer referenced type or array element
     unsigned long count; //TYPE_ARRAY
+    char *tag; //TYPE_STRUCTURE: the source tag until identifier resolution, then the unique tag
+    int is_union; //TYPE_STRUCTURE
 } Type;
+
+typedef struct {
+    char *name;
+    Type *type;
+    int offset;
+} MemberEntry;
+
+typedef struct StructEntry {
+    char *tag;
+    int is_union;
+    int size,alignment;
+    MemberEntry *members;
+    int member_count;
+    int classified; //the eightbyte classification below is cached
+    int in_memory;
+    int class_count;
+    int classes[2];
+    struct StructEntry *next;
+} StructEntry;
+
+//a structure type is complete once its tag is in this table
+static StructEntry *type_table=NULL;
+
+StructEntry *type_table_find(const char *tag){
+    for (StructEntry *e=type_table;e;e=e->next) if (strcmp(e->tag,tag)==0) return e;
+    return NULL;
+}
+
+void type_table_add(StructEntry *entry){
+    entry->next=type_table;
+    type_table=entry;
+}
+
+MemberEntry *member_find(StructEntry *entry,const char *name){
+    for (int i=0;i<entry->member_count;i++) if (strcmp(entry->members[i].name,name)==0) return &entry->members[i];
+    return NULL;
+}
+
+static StructEntry *complete_struct_entry(Type *t){
+    StructEntry *entry=type_table_find(t->tag);
+    if (!entry){ fprintf(stderr,"Type Error: invalid use of incomplete structure type\n"); exit(1); }
+    return entry;
+}
 
 Type *type_int(void){
     static Type t={.kind=TYPE_INT};
@@ -144,6 +194,7 @@ Type *integer_promotion(Type *t){ return is_character_type(t) ? type_int() : t; 
 
 int type_size(Type *t){
     if (is_character_type(t)) return 1;
+    if (t->kind==TYPE_STRUCTURE) return complete_struct_entry(t)->size;
     if (t->kind==TYPE_ARRAY){
         int element_size=type_size(t->referenced);
         if (t->count<=0 || t->count>(unsigned long)(INT_MAX/element_size)){
@@ -153,6 +204,13 @@ int type_size(Type *t){
         return (int)t->count*element_size;
     }
     return (t->kind==TYPE_LONG || t->kind==TYPE_ULONG || t->kind==TYPE_DOUBLE || t->kind==TYPE_POINTER) ? 8 : 4;
+}
+
+//alignment of the type itself; variable_alignment adds the rule for large array variables
+int type_alignment(Type *t){
+    if (t->kind==TYPE_ARRAY) return type_alignment(t->referenced);
+    if (t->kind==TYPE_STRUCTURE) return complete_struct_entry(t)->alignment;
+    return type_size(t);
 }
 
 //sizeof may name a type far larger than any object type_size accepts
@@ -192,6 +250,12 @@ Type *make_pointer_type(Type *referenced){
     return t;
 }
 
+Type *make_structure_type(const char *tag,int is_union){
+    Type *t=calloc(1,sizeof(Type));
+    t->kind=TYPE_STRUCTURE; t->tag=strdup(tag); t->is_union=is_union;
+    return t;
+}
+
 Type *make_array_type(Type *element,unsigned long count){
     Type *t=calloc(1,sizeof(Type));
     t->kind=TYPE_ARRAY; t->referenced=element; t->count=count;
@@ -202,6 +266,7 @@ int type_equal(Type *a,Type *b){
     if (a->kind!=b->kind) return 0;
     if (a->kind==TYPE_ARRAY) return a->count==b->count && type_equal(a->referenced,b->referenced);
     if (a->kind==TYPE_POINTER) return type_equal(a->referenced,b->referenced);
+    if (a->kind==TYPE_STRUCTURE) return strcmp(a->tag,b->tag)==0;
     if (a->kind!=TYPE_FUNCTION) return 1;
 
     if (a->param_count!=b->param_count) return 0;
@@ -212,12 +277,13 @@ int type_equal(Type *a,Type *b){
     return 1;
 }
 
-//Void, arrays and functions are the only non-scalar types
 int is_scalar(Type *t){
-    return t->kind!=TYPE_VOID && t->kind!=TYPE_ARRAY && t->kind!=TYPE_FUNCTION;
+    return t->kind!=TYPE_VOID && t->kind!=TYPE_ARRAY && t->kind!=TYPE_FUNCTION && t->kind!=TYPE_STRUCTURE;
 }
 
+//checks the type table as it stands at this point of type checking
 int is_complete(Type *t){
+    if (t->kind==TYPE_STRUCTURE) return type_table_find(t->tag)!=NULL;
     return t->kind!=TYPE_VOID;
 }
 
@@ -316,6 +382,8 @@ typedef enum {
     EXP_SUBSCRIPT,
     EXP_SIZEOF, // sizeof e
     EXP_SIZEOF_TYPE, // sizeof (type-name)
+    EXP_DOT, // e.member
+    EXP_ARROW, // e->member
 }ExpType;
 
 typedef enum {
@@ -395,6 +463,11 @@ typedef struct Exp {
             struct Exp *exp;
         } addr_of;
 
+        struct { //for EXP_DOT and EXP_ARROW
+            struct Exp *exp;
+            char *name;
+        } member;
+
         struct Exp *sizeof_exp; //for EXP_SIZEOF
         Type *sizeof_type; //for EXP_SIZEOF_TYPE
     };
@@ -452,14 +525,29 @@ typedef struct Function Function;
 
 typedef enum {
     DECL_VAR,
-    DECL_FUN
+    DECL_FUN,
+    DECL_STRUCT
 } DeclarationType;
+
+typedef struct {
+    char *name;
+    Type *type;
+} MemberDeclaration;
+
+//no members: declares the tag without defining the type
+typedef struct {
+    char *tag;
+    int is_union;
+    MemberDeclaration *members;
+    int member_count;
+} StructDeclaration;
 
 typedef struct Declaration {
     DeclarationType type;
     union {
         VariableDeclaration *var;
         Function *fun;
+        StructDeclaration *structure;
     };
 } Declaration;
 
@@ -1141,6 +1229,8 @@ TokenType check_keyword(const char *s){
     if (strcmp(s,"case")==0) return TOK_CASE;
     if (strcmp(s,"default")==0) return TOK_DEFAULT;
     if (strcmp(s,"sizeof")==0) return TOK_SIZEOF;
+    if (strcmp(s,"struct")==0) return TOK_STRUCT;
+    if (strcmp(s,"union")==0) return TOK_UNION;
 
     return TOK_IDENTIFIER;
 }
@@ -1153,7 +1243,15 @@ static char decode_escape(char c){
     return values[position-escapes];
 }
 
-void lex(const char *input){
+char *read_file(const char *filename);
+
+/*
+The only preprocessing done: #include "file" is lexed in place, relative to the
+including file. Every other directive line, #include <...> included, is skipped.
+*/
+static void lex_include(const char *directive,const char *including_path);
+
+static void lex_source(const char *input,const char *path){
     const char *p=input;
     while (*p!='\0'){
         // skip space
@@ -1162,8 +1260,8 @@ void lex(const char *input){
             continue;
         }
 
-        //skip #
         if (*p=='#'){
+            lex_include(p,path);
             while (*p!='\0' && *p!='\n') {
                 p++;
             }
@@ -1307,6 +1405,10 @@ void lex(const char *input){
             case '~':
                 add_token(TOK_COMPLEMENT,NULL);
                 break;
+            //a '.' followed by a digit was lexed as a floating constant above
+            case '.':
+                add_token(TOK_DOT,NULL);
+                break;
             case '+':
                 if (*(p+1)=='+') {add_token(TOK_INCREMENT,NULL);p++;}
                 else if (*(p+1)=='=') {add_token(TOK_PLUS_ASSIGN,NULL),p++;}
@@ -1330,6 +1432,9 @@ void lex(const char *input){
                     p++;
                 }else if (*(p+1)=='='){
                     add_token(TOK_MINUS_ASSIGN,NULL);
+                    p++;
+                }else if (*(p+1)=='>'){
+                    add_token(TOK_ARROW,NULL);
                     p++;
                 }
                 else{ //deal with -
@@ -1425,6 +1530,34 @@ void lex(const char *input){
         }
         p++;
     }
+}
+
+static void lex_include(const char *directive,const char *including_path){
+    const char *p=directive+1;
+    while (*p==' ' || *p=='\t') p++;
+    if (strncmp(p,"include",7)!=0) return;
+    p+=7;
+    while (*p==' ' || *p=='\t') p++;
+    if (*p!='"') return;
+    const char *name=++p;
+    while (*p && *p!='"' && *p!='\n') p++;
+    if (*p!='"'){ fprintf(stderr,"Lexer Error: malformed #include\n"); exit(1); }
+
+    const char *slash=strrchr(including_path,'/');
+    int dir_length=slash ? (int)(slash-including_path)+1 : 0;
+    int name_length=(int)(p-name);
+    char *path=malloc((size_t)dir_length+name_length+1);
+    memcpy(path,including_path,(size_t)dir_length);
+    memcpy(path+dir_length,name,(size_t)name_length);
+    path[dir_length+name_length]='\0';
+
+    char *text=read_file(path);
+    if (!text){ fprintf(stderr,"Lexer Error: cannot open include file %s\n",path); exit(1); }
+    lex_source(text,path);
+}
+
+void lex(const char *input,const char *path){
+    lex_source(input,path);
     add_token(TOK_EOF,NULL);
 }
 
@@ -1459,6 +1592,10 @@ typedef struct IdentifierMap{
 
     // 1= have linkage for function, 0 = no linkage for local variable / parameter
     int has_linkage;
+
+    //structure tags share the map and its scoping but form their own namespace
+    int is_tag;
+    int is_union;
 
     struct IdentifierMap *next;
 } IdentifierMap;
@@ -1498,7 +1635,22 @@ void resolve_for_init(ForInit *init,IdentifierMap **map){
 }
 
 int is_type_specifier(TokenType type){
-    return type==TOK_CHAR || type==TOK_INT || type==TOK_LONG || type==TOK_SIGNED || type==TOK_UNSIGNED || type==TOK_DOUBLE || type==TOK_VOID;
+    return type==TOK_CHAR || type==TOK_INT || type==TOK_LONG || type==TOK_SIGNED || type==TOK_UNSIGNED || type==TOK_DOUBLE || type==TOK_VOID
+        || type==TOK_STRUCT || type==TOK_UNION;
+}
+
+//"struct" <identifier> and "union" <identifier> are two-token type specifiers
+static TokenType take_type_specifier(Type **structure){
+    Token tok=take();
+    if (tok.type==TOK_STRUCT || tok.type==TOK_UNION){
+        Token tag=take();
+        if (tag.type!=TOK_IDENTIFIER){
+            fprintf(stderr,"Parse Error: expected structure tag\n");
+            exit(1);
+        }
+        *structure=make_structure_type(tag.value,tok.type==TOK_UNION);
+    }
+    return tok.type;
 }
 
 int is_declaration_start(void) {
@@ -1506,8 +1658,15 @@ int is_declaration_start(void) {
     return is_type_specifier(type) || type==TOK_STATIC || type==TOK_EXTERN;
 }
 
-// specifiers in any order, none repeated, not both signed and unsigned; double and void stand alone
-Type *parse_type(TokenType *types,int count){
+// specifiers in any order, none repeated, not both signed and unsigned; double, void and structures stand alone
+Type *parse_type(TokenType *types,int count,Type *structure){
+    if (structure){
+        if (count!=1){
+            fprintf(stderr,"Parse Error: invalid type specifier\n");
+            exit(1);
+        }
+        return structure;
+    }
     int has_char=0,has_int=0,has_long=0,has_signed=0,has_unsigned=0,has_double=0,has_void=0;
 
     for (int i=0;i<count;i++){
@@ -1541,16 +1700,17 @@ Type *parse_type(TokenType *types,int count){
 Type *parse_type_specifiers(void){
     TokenType types[4];
     int count=0;
+    Type *structure=NULL;
 
     while (is_type_specifier(peek().type)){
         if (count==4){
             fprintf(stderr,"Parse Error: invalid type specifier\n");
             exit(1);
         }
-        types[count++]=take().type;
+        types[count++]=take_type_specifier(&structure);
     }
 
-    return parse_type(types,count);
+    return parse_type(types,count,structure);
 }
 
 BlockItem *parse_block_item() {
@@ -1740,9 +1900,8 @@ DeclInfo process_declarator(Declarator *d,Type *base){
                     fprintf(stderr,"Parse Error: function-typed parameter '%s' is not supported\n",param.name);
                     exit(1);
                 }
-                //validate before the decay hides an array of void behind a pointer
-                validate_type_specifier(param.type);
-                types[i]=param.type->kind==TYPE_ARRAY ? make_pointer_type(param.type->referenced) : param.type;
+                //array parameters decay in the type checker, once structure completeness is known
+                types[i]=param.type;
                 names[i]=param.name;
             }
 
@@ -2139,12 +2298,24 @@ Exp *parse_unary_exp(void){
     //handle postfix ++/--
     // now  IDENTIFIER and LPAREN can continue parse ++ or --
     Token next=peek();
-    while (next.type==TOK_INCREMENT || next.type==TOK_DECREMENT || next.type==TOK_LBRACKET){
+    while (next.type==TOK_INCREMENT || next.type==TOK_DECREMENT || next.type==TOK_LBRACKET || next.type==TOK_DOT || next.type==TOK_ARROW){
         if (next.type==TOK_LBRACKET){
             take();
             Exp *sub=calloc(1,sizeof(Exp)); sub->type=EXP_SUBSCRIPT;
             sub->subscript.left=inner; sub->subscript.right=parse_exp(0);
             expect(TOK_RBRACKET); inner=sub; next=peek(); continue;
+        }
+        if (next.type==TOK_DOT || next.type==TOK_ARROW){
+            take();
+            Token member=take();
+            if (member.type!=TOK_IDENTIFIER){
+                fprintf(stderr,"Parse Error: expected member name\n");
+                exit(1);
+            }
+            Exp *access=calloc(1,sizeof(Exp));
+            access->type=next.type==TOK_DOT ? EXP_DOT : EXP_ARROW;
+            access->member.exp=inner; access->member.name=strdup(member.value);
+            inner=access; next=peek(); continue;
         }
         take();
         int is_inc=(next.type==TOK_INCREMENT);
@@ -2302,15 +2473,14 @@ int is_specifier_token(TokenType type){
 ParsedSpecifiers parse_type_and_storage_class(){
     TokenType *specifiers=NULL;
     int specifier_count=0;
+    Type *structure=NULL;
 
     while(is_specifier_token(peek().type)){
-        Token tok=take();
-
         specifiers=realloc(
             specifiers,
             sizeof(TokenType)*(specifier_count+1)
         );
-        specifiers[specifier_count++]=tok.type;
+        specifiers[specifier_count++]=take_type_specifier(&structure);
     }
 
     TokenType *types=malloc(sizeof(TokenType)*(specifier_count+1));
@@ -2332,7 +2502,7 @@ ParsedSpecifiers parse_type_and_storage_class(){
 
     free(specifiers);
 
-    Type *type=parse_type(types,type_count);
+    Type *type=parse_type(types,type_count,structure);
     free(types);
 
     if (storage_count>1){
@@ -2404,7 +2574,46 @@ Initializer *parse_initializer(void){
     expect(TOK_RBRACE); return init;
 }
 
+// <struct-declaration> ::= ("struct" | "union") <identifier> [ "{" { <member-declaration> }+ "}" ] ";"
+// <member-declaration> ::= { <type-specifier> }+ <declarator> ";"
+static Declaration *parse_struct_declaration(void){
+    StructDeclaration *structure=calloc(1,sizeof(StructDeclaration));
+    structure->is_union=take().type==TOK_UNION;
+    structure->tag=strdup(take().value);
+
+    if (peek().type==TOK_LBRACE){
+        take();
+        if (peek().type==TOK_RBRACE){
+            fprintf(stderr,"Parse Error: structure declaration needs at least one member\n");
+            exit(1);
+        }
+        while (peek().type!=TOK_RBRACE){
+            Type *base=parse_type_specifiers();
+            DeclInfo member=process_declarator(parse_declarator(0),base);
+            if (member.type->kind==TYPE_FUNCTION){
+                fprintf(stderr,"Parse Error: structure member '%s' declared as a function\n",member.name);
+                exit(1);
+            }
+            expect(TOK_SEMICOLON);
+            structure->members=realloc(structure->members,sizeof(MemberDeclaration)*(structure->member_count+1));
+            structure->members[structure->member_count++]=(MemberDeclaration){member.name,member.type};
+        }
+        take();
+    }
+    expect(TOK_SEMICOLON);
+
+    Declaration *decl=calloc(1,sizeof(Declaration));
+    decl->type=DECL_STRUCT;
+    decl->structure=structure;
+    return decl;
+}
+
 Declaration *parse_declaration(){
+    if ((peek().type==TOK_STRUCT || peek().type==TOK_UNION) && token_list[token_pos+1].type==TOK_IDENTIFIER){
+        TokenType after_tag=token_list[token_pos+2].type;
+        if (after_tag==TOK_LBRACE || after_tag==TOK_SEMICOLON) return parse_struct_declaration();
+    }
+
     ParsedSpecifiers specs=parse_type_and_storage_class();
 
     DeclInfo info=process_declarator(parse_declarator(0),specs.type);
@@ -2515,6 +2724,9 @@ void typecheck_and_convert(Exp **slot,Symbol **symbols){
         Exp *decay=make_addr_of_exp(*slot);
         decay->exp_type=make_pointer_type((*slot)->exp_type->referenced);
         *slot=decay;
+    }else if ((*slot)->exp_type->kind==TYPE_STRUCTURE && !is_complete((*slot)->exp_type)){
+        fprintf(stderr,"Type Error: invalid use of incomplete structure type\n");
+        exit(1);
     }
 }
 void typecheck_for_init(ForInit *init,Symbol **symbols);
@@ -2712,7 +2924,8 @@ static void typecheck_scalar(Exp **slot,Symbol **symbols,const char *context) {
 }
 
 int is_lvalue(Exp *e) {
-    return e->type==EXP_STRING || e->type==EXP_VAR || e->type==EXP_DEREFERENCE || e->type==EXP_SUBSCRIPT;
+    if (e->type==EXP_DOT) return is_lvalue(e->member.exp);
+    return e->type==EXP_STRING || e->type==EXP_VAR || e->type==EXP_DEREFERENCE || e->type==EXP_SUBSCRIPT || e->type==EXP_ARROW;
 }
 
 static void check_lvalue(Exp *e,const char *context) {
@@ -3022,6 +3235,7 @@ void typecheck_expression(Exp *exp,Symbol **symbols) {
             if (t1->kind==TYPE_VOID && t2->kind==TYPE_VOID) common_type=type_void();
             else if (is_arithmetic(t1) && is_arithmetic(t2)) common_type=get_common_type(t1,t2);
             else if (is_pointer(t1) || is_pointer(t2)) common_type=get_common_pointer_type(exp->conditional.true_expr,exp->conditional.false_expr);
+            else if (t1->kind==TYPE_STRUCTURE && type_equal(t1,t2)) common_type=t1;
             else {
                 fprintf(stderr,"Type Error: cannot convert branches of conditional to a common type\n");
                 exit(1);
@@ -3055,6 +3269,30 @@ void typecheck_expression(Exp *exp,Symbol **symbols) {
             exp->exp_type=exp->deref.exp->exp_type->referenced;
             return;
 
+        case EXP_DOT:
+        case EXP_ARROW: {
+            typecheck_and_convert(&exp->member.exp,symbols);
+            Type *t=exp->member.exp->exp_type;
+            if (exp->type==EXP_ARROW){
+                if (!is_pointer(t)){
+                    fprintf(stderr,"Type Error: -> requires a pointer to a structure\n");
+                    exit(1);
+                }
+                t=t->referenced;
+            }
+            if (t->kind!=TYPE_STRUCTURE){
+                fprintf(stderr,"Type Error: member access on a non-structure\n");
+                exit(1);
+            }
+            MemberEntry *member=member_find(complete_struct_entry(t),exp->member.name);
+            if (!member){
+                fprintf(stderr,"Type Error: structure has no member '%s'\n",exp->member.name);
+                exit(1);
+            }
+            exp->exp_type=member->type;
+            return;
+        }
+
         case EXP_ADDR_OF:
             typecheck_expression(exp->addr_of.exp,symbols);
             check_lvalue(exp->addr_of.exp,"address-of");
@@ -3075,12 +3313,22 @@ void typecheck_expression(Exp *exp,Symbol **symbols) {
     }
 }
 
+//a union initializer only ever initializes its first member
+static int initialized_member_count(StructEntry *entry){
+    return entry->is_union ? 1 : entry->member_count;
+}
+
 static Initializer *zero_initializer(Type *t){
     Initializer *init=calloc(1,sizeof(Initializer)); init->type=t;
     if (t->kind==TYPE_ARRAY){
         init->compound=1; init->count=(int)t->count;
         init->items=calloc(t->count,sizeof(Initializer*));
         for (int i=0;i<(int)t->count;i++) init->items[i]=zero_initializer(t->referenced);
+    }else if (t->kind==TYPE_STRUCTURE){
+        StructEntry *entry=complete_struct_entry(t);
+        init->compound=1; init->count=initialized_member_count(entry);
+        init->items=calloc(init->count,sizeof(Initializer*));
+        for (int i=0;i<init->count;i++) init->items[i]=zero_initializer(entry->members[i].type);
     }else{
         init->exp=make_constant_exp(make_const(t,0)); init->exp->exp_type=t;
     }
@@ -3094,6 +3342,15 @@ static void check_initializer(Initializer *init,Type *t,Symbol **symbols){
             fprintf(stderr,"Type Error: string does not fit character array\n"); exit(1);
         }
         init->exp->exp_type=t;
+        return;
+    }
+    if (t->kind==TYPE_STRUCTURE && init->compound){
+        StructEntry *entry=complete_struct_entry(t);
+        int count=initialized_member_count(entry);
+        if (init->count>count){ fprintf(stderr,"Type Error: too many elements in structure initializer\n"); exit(1); }
+        for (int i=0;i<init->count;i++) check_initializer(init->items[i],entry->members[i].type,symbols);
+        init->items=realloc(init->items,sizeof(Initializer*)*count);
+        while (init->count<count){ init->items[init->count]=zero_initializer(entry->members[init->count].type); init->count++; }
         return;
     }
     if (t->kind!=TYPE_ARRAY){
@@ -3119,7 +3376,18 @@ static StaticInitList zero_static_list(Type *t){
 }
 
 static void flatten_static_initializer(Initializer *init,StaticInitList *list){
-    if (init->compound){
+    //padding between members and at the end is zeroed too
+    if (init->compound && init->type->kind==TYPE_STRUCTURE){
+        StructEntry *entry=complete_struct_entry(init->type);
+        long current=0;
+        for (int i=0;i<init->count;i++){
+            MemberEntry *member=&entry->members[i];
+            if (member->offset>current) append_static_init(list,(StaticInit){INIT_ZERO,{member->offset-current}});
+            flatten_static_initializer(init->items[i],list);
+            current=member->offset+type_size(member->type);
+        }
+        if (entry->size>current) append_static_init(list,(StaticInit){INIT_ZERO,{entry->size-current}});
+    }else if (init->compound){
         for (int i=0;i<init->count;i++) flatten_static_initializer(init->items[i],list);
     }else if (init->type->kind==TYPE_ARRAY && init->exp->type==EXP_STRING){
         ByteString bytes=init->exp->string.bytes;
@@ -3135,7 +3403,7 @@ static void flatten_static_initializer(Initializer *init,StaticInitList *list){
         append_static_init(list,pointer);
     }else{
         Const c;
-        if (!eval_const_expr(init->exp,&c)){ fprintf(stderr,"Type Error: non-constant static initializer\n"); exit(1); }
+        if (init->type->kind==TYPE_STRUCTURE || !eval_const_expr(init->exp,&c)){ fprintf(stderr,"Type Error: non-constant static initializer\n"); exit(1); }
         StaticInit v=const_to_static_init(c,init->type);
         unsigned long bits=0;
         if (v.type==INIT_DOUBLE) memcpy(&bits,&v.dvalue,sizeof(bits)); else bits=(unsigned long)v.value;
@@ -3147,6 +3415,55 @@ static void flatten_static_initializer(Initializer *init,StaticInitList *list){
 static StaticInitList eval_static_initializer(Initializer *init,Type *target,Symbol **symbols){
     check_initializer(init,target,symbols);
     StaticInitList list={0}; flatten_static_initializer(init,&list); return list;
+}
+
+static int round_up(int n,int alignment){
+    return (n+alignment-1)/alignment*alignment;
+}
+
+//a declaration with members defines the type: lay it out and add it to the type table
+void typecheck_struct_declaration(StructDeclaration *decl) {
+    if (decl->member_count==0) return;
+    if (type_table_find(decl->tag)) {
+        fprintf(stderr,"Type Error: structure type redefined\n");
+        exit(1);
+    }
+
+    StructEntry *entry=calloc(1,sizeof(StructEntry));
+    entry->tag=decl->tag;
+    entry->is_union=decl->is_union;
+    entry->members=calloc(decl->member_count,sizeof(MemberEntry));
+    entry->alignment=1;
+    int size=0;
+
+    for (int i=0;i<decl->member_count;i++) {
+        MemberDeclaration *member=&decl->members[i];
+        for (int j=0;j<i;j++) {
+            if (strcmp(decl->members[j].name,member->name)==0) {
+                fprintf(stderr,"Type Error: duplicate member '%s'\n",member->name);
+                exit(1);
+            }
+        }
+        validate_type_specifier(member->type);
+        if (!is_complete(member->type)) {
+            fprintf(stderr,"Type Error: member '%s' has incomplete type\n",member->name);
+            exit(1);
+        }
+        int alignment=type_alignment(member->type);
+        int member_size=type_size(member->type);
+        int offset=decl->is_union ? 0 : round_up(size,alignment);
+        if (member_size>INT_MAX-offset) {
+            fprintf(stderr,"Type Error: structure is too large\n");
+            exit(1);
+        }
+        entry->members[i]=(MemberEntry){member->name,member->type,offset};
+        if (alignment>entry->alignment) entry->alignment=alignment;
+        if (offset+member_size>size) size=offset+member_size;
+    }
+
+    entry->member_count=decl->member_count;
+    entry->size=round_up(size,entry->alignment);
+    type_table_add(entry);
 }
 
 static void validate_variable_type(VariableDeclaration *decl) {
@@ -3461,7 +3778,10 @@ void typecheck_block_items(
         BlockItem *bi=items[i];
 
         if (bi->type==BI_DECL) {
-            if (bi->decl->type==DECL_VAR) {
+            if (bi->decl->type==DECL_STRUCT) {
+                typecheck_struct_declaration(bi->decl->structure);
+            }
+            else if (bi->decl->type==DECL_VAR) {
                 typecheck_local_variable_declaration(
                     bi->decl->var,
                     symbols
@@ -3490,10 +3810,21 @@ void typecheck_function_declaration(
     if (fn->fun_type->ret->kind==TYPE_ARRAY){ fprintf(stderr,"Type Error: function returns array\n"); exit(1); }
     validate_type_specifier(fn->fun_type);
     for (int i=0;i<fn->fun_type->param_count;i++) {
-        if (fn->fun_type->params[i]->kind==TYPE_VOID) {
+        Type *param=fn->fun_type->params[i];
+        if (param->kind==TYPE_VOID) {
             fprintf(stderr,"Type Error: parameter of function '%s' declared void\n",fn->name);
             exit(1);
         }
+        if (param->kind==TYPE_ARRAY) fn->fun_type->params[i]=make_pointer_type(param->referenced);
+        //a definition needs the size of every parameter and of the return value
+        if (fn->has_body && param->kind==TYPE_STRUCTURE && !is_complete(param)) {
+            fprintf(stderr,"Type Error: parameter of function '%s' has incomplete type\n",fn->name);
+            exit(1);
+        }
+    }
+    if (fn->has_body && fn->fun_type->ret->kind==TYPE_STRUCTURE && !is_complete(fn->fun_type->ret)) {
+        fprintf(stderr,"Type Error: function '%s' returns an incomplete type\n",fn->name);
+        exit(1);
     }
 
     int has_body=fn->has_body;
@@ -3596,6 +3927,9 @@ Symbol *typecheck_program(Program *prog) {
                 &symbols
             );
         }
+        else if (decl->type==DECL_STRUCT) {
+            typecheck_struct_declaration(decl->structure);
+        }
         else {
             typecheck_file_scope_variable_declaration(
                 decl->var,
@@ -3663,9 +3997,17 @@ void resolve_block_items(BlockItem **items,int count,IdentifierMap **map);
 
 IdentifierMap *map_find(IdentifierMap *map, const char *name){
     while (map) {
-        if (strcmp(map->user_name,name)==0) {
+        if (!map->is_tag && strcmp(map->user_name,name)==0) {
             return map;
         }
+        map=map->next;
+    }
+    return NULL;
+}
+
+IdentifierMap *tag_find(IdentifierMap *map,const char *tag){
+    while (map) {
+        if (map->is_tag && strcmp(map->user_name,tag)==0) return map;
         map=map->next;
     }
     return NULL;
@@ -3682,7 +4024,7 @@ void map_add(IdentifierMap **map,
             const char *unique_name,
             int from_current_block,
             int has_linkage) {
-                IdentifierMap *entry=malloc(sizeof(IdentifierMap));
+                IdentifierMap *entry=calloc(1,sizeof(IdentifierMap));
                 entry->user_name=strdup(user_name);
                 entry->unique_name=strdup(unique_name);
                 entry->from_current_block=from_current_block;
@@ -3701,6 +4043,8 @@ IdentifierMap *copy_identifier_map(IdentifierMap *map){
         node->unique_name=strdup(map->unique_name);
         node->from_current_block=0;
         node->has_linkage=map->has_linkage;
+        node->is_tag=map->is_tag;
+        node->is_union=map->is_union;
         node->next=NULL;
 
         *tail=node;
@@ -3773,9 +4117,69 @@ void check_goto_statement(Statement *stmt,LabelMap *labels,const char *fun_name)
     }
 }
 
+//replace every structure tag in t with the unique tag currently in scope
+Type *resolve_type(Type *t,IdentifierMap *map){
+    switch (t->kind){
+        case TYPE_STRUCTURE: {
+            IdentifierMap *entry=tag_find(map,t->tag);
+            if (!entry){
+                fprintf(stderr,"Semantic Error: undeclared structure tag '%s'\n",t->tag);
+                exit(1);
+            }
+            if (entry->is_union!=t->is_union){
+                fprintf(stderr,"Semantic Error: tag '%s' used with the wrong kind of structure\n",t->tag);
+                exit(1);
+            }
+            return make_structure_type(entry->unique_name,t->is_union);
+        }
+        case TYPE_POINTER:
+            return make_pointer_type(resolve_type(t->referenced,map));
+        case TYPE_ARRAY:
+            return make_array_type(resolve_type(t->referenced,map),t->count);
+        case TYPE_FUNCTION: {
+            Type **params=t->param_count ? calloc(t->param_count,sizeof(Type*)) : NULL;
+            for (int i=0;i<t->param_count;i++) params[i]=resolve_type(t->params[i],map);
+            return make_function_type(params,t->param_count,resolve_type(t->ret,map));
+        }
+        default:
+            return t;
+    }
+}
+
+static char *make_unique_tag(const char *tag){
+    static int tag_counter=0;
+    char *name=malloc(strlen(tag)+16);
+    sprintf(name,"%s.%d",tag,tag_counter++);
+    return name;
+}
+
+//the tag enters the map before its members, so a structure can point to itself
+void resolve_struct_declaration(StructDeclaration *decl,IdentifierMap **map){
+    IdentifierMap *prev=tag_find(*map,decl->tag);
+    char *unique;
+    if (prev && prev->from_current_block){
+        if (prev->is_union!=decl->is_union){
+            fprintf(stderr,"Semantic Error: tag '%s' redeclared as a different kind of structure\n",decl->tag);
+            exit(1);
+        }
+        unique=prev->unique_name;
+    }else{
+        unique=make_unique_tag(decl->tag);
+        map_add(map,decl->tag,unique,1,0);
+        (*map)->is_tag=1;
+        (*map)->is_union=decl->is_union;
+    }
+    decl->tag=strdup(unique);
+    for (int i=0;i<decl->member_count;i++) decl->members[i].type=resolve_type(decl->members[i].type,*map);
+}
+
 void resolve_expression(Exp *e,IdentifierMap *map){
     if (!e) return;
     switch (e->type){
+        case EXP_DOT:
+        case EXP_ARROW:
+            resolve_expression(e->member.exp,map);
+            break;
 
         case EXP_CONDITIONAL:
             resolve_expression(e->conditional.condition,map);
@@ -3788,6 +4192,7 @@ void resolve_expression(Exp *e,IdentifierMap *map){
             break;
 
         case EXP_CAST:
+            e->cast.target_type=resolve_type(e->cast.target_type,map);
             resolve_expression(e->cast.exp,map);
             break;
 
@@ -3860,6 +4265,7 @@ void resolve_expression(Exp *e,IdentifierMap *map){
             resolve_expression(e->sizeof_exp,map);
             break;
         case EXP_SIZEOF_TYPE:
+            e->sizeof_type=resolve_type(e->sizeof_type,map);
             break;
     }
 }
@@ -3869,6 +4275,7 @@ char *resolve_local_name(const char *name,IdentifierMap **map){
 
     while(curr) {
         if (
+            !curr->is_tag &&
             strcmp(curr->user_name,name)==0 &&
             curr->from_current_block
         ) {
@@ -3900,6 +4307,7 @@ void resolve_file_scope_variable_declaration(
     VariableDeclaration *decl,
     IdentifierMap **map
 ) {
+    decl->var_type=resolve_type(decl->var_type,*map);
     map_add(
         map,
         decl->name,
@@ -3913,6 +4321,7 @@ void resolve_local_variable_declaration(
     VariableDeclaration *decl,
     IdentifierMap **map
 ) {
+    decl->var_type=resolve_type(decl->var_type,*map);
     IdentifierMap *prev=map_find(*map,decl->name);
 
     if (prev && prev->from_current_block) {
@@ -3978,6 +4387,7 @@ void resolve_function_declaration(
         exit(1);
     }
 
+    fn->fun_type=resolve_type(fn->fun_type,*map);
     map_add(
         map,
         fn->name,
@@ -4080,7 +4490,10 @@ void resolve_block_items(BlockItem **items,int count,IdentifierMap **map){
         BlockItem *bi=items[i];
 
         if (bi->type==BI_DECL){
-            if (bi->decl->type==DECL_VAR){
+            if (bi->decl->type==DECL_STRUCT){
+                resolve_struct_declaration(bi->decl->structure,map);
+            }
+            else if (bi->decl->type==DECL_VAR){
                 resolve_local_variable_declaration(
                     bi->decl->var,
                     map
@@ -4541,7 +4954,10 @@ void resolve_program(Program *prog){
     for(int i=0;i<prog->declaration_count;i++) {
         Declaration *decl=prog->declarations[i];
 
-        if (decl->type==DECL_VAR) {
+        if (decl->type==DECL_STRUCT) {
+            resolve_struct_declaration(decl->structure,&map);
+        }
+        else if (decl->type==DECL_VAR) {
             resolve_file_scope_variable_declaration(
                 decl->var,
                 &map
@@ -4652,12 +5068,10 @@ AsmType type_to_asm_type(Type *t){
     return type_size(t)==8 ? ASM_QUADWORD : ASM_LONGWORD;
 }
 
-int type_alignment(Type *t){
-    if (t->kind==TYPE_ARRAY){
-        if (type_size(t)>=16) return 16;
-        while (t->kind==TYPE_ARRAY) t=t->referenced;
-    }
-    return type_size(t);
+//array variables of 16 bytes or more are 16-byte aligned (System V)
+int variable_alignment(Type *t){
+    if (t->kind==TYPE_ARRAY && type_size(t)>=16) return 16;
+    return type_alignment(t);
 }
 
 static Type *variable_type(Symbol *symbols,const char *name){
@@ -5245,7 +5659,7 @@ static AsmSymbol *build_backend_symbols(Symbol *symbols){
             }else{
                 asm_entry->asm_type=entry->type->kind==TYPE_ARRAY ? ASM_LONGWORD : type_to_asm_type(entry->type);
                 asm_entry->byte_size=type_size(entry->type);
-                asm_entry->alignment=type_alignment(entry->type);
+                asm_entry->alignment=variable_alignment(entry->type);
             }
             asm_entry->is_aggregate=entry->type->kind==TYPE_ARRAY;
             asm_entry->is_static=(entry->attr_type==SYMBOL_ATTR_STATIC || entry->attr_type==SYMBOL_ATTR_CONSTANT);
@@ -5321,7 +5735,7 @@ AsmProg *tacky_to_asm(TackyProgram *tacky,Symbol *symbols){
             case TACKY_TOP_STATIC_CONSTANT: {
                 TackyStaticVariable *value=top_level->static_variable;
                 AsmStaticConstant *constant=calloc(1,sizeof(AsmStaticConstant));
-                constant->name=strdup(value->name); constant->alignment=type_alignment(value->type);
+                constant->name=strdup(value->name); constant->alignment=variable_alignment(value->type);
                 constant->init=value->init.items[0];
                 asm_top->type=ASM_TOP_STATIC_CONSTANT; asm_top->static_constant=constant;
                 break;
@@ -5340,7 +5754,7 @@ AsmProg *tacky_to_asm(TackyProgram *tacky,Symbol *symbols){
                 }
                 asm_var->name=strdup(tacky_var->name);
                 asm_var->global=tacky_var->global;
-                asm_var->alignment=type_alignment(tacky_var->type);
+                asm_var->alignment=variable_alignment(tacky_var->type);
                 asm_var->init=tacky_var->init;
 
                 asm_top->type=ASM_TOP_STATIC_VARIABLE;
@@ -7181,7 +7595,7 @@ int main(int argc,char *argv[]){
     }
 
     //lex
-    lex(input);
+    lex(input,input_path);
     if (stage==1){
         return 0;
     }
