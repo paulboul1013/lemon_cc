@@ -936,6 +936,7 @@ typedef struct {
         } memory;
         char *data_name;
     };
+    int data_offset; //AS_DATA: name+data_offset(%rip)
 } AsmOperand;
 
 typedef struct AsmInst {
@@ -1000,6 +1001,7 @@ typedef struct AsmSymbol {
     int is_static;    //ObjEntry
     int is_constant;  //ObjEntry: a StaticConstant, emitted with a local label
     int defined;      //FunEntry
+    int return_on_stack; //FunEntry: the caller passes the return value's address in RDI
     struct AsmSymbol *next;
 } AsmSymbol;
 
@@ -1045,7 +1047,8 @@ typedef enum {
     TACKY_INST_STORE, // *dst = src
     TACKY_INST_GET_ADDRESS, // dst = &src
     TACKY_INST_ADD_PTR,
-    TACKY_INST_COPY_TO_OFFSET
+    TACKY_INST_COPY_TO_OFFSET, // dst[offset] = src
+    TACKY_INST_COPY_FROM_OFFSET // dst = src[offset]
 } TackyInstType;
 
 typedef struct TackyInstruction{
@@ -5182,6 +5185,7 @@ static const AsmReg DOUBLE_ARG_REGISTERS[8]={
 typedef struct {
     AsmType type;
     AsmOperand operand;
+    int irregular_size; //0, or the 2, 3, 5, 6 or 7 bytes a final eightbyte holds: no single mov fits
 } TypedOperand;
 
 typedef struct {
@@ -5189,21 +5193,157 @@ typedef struct {
     int int_count;
     AsmOperand double_args[8];
     int double_count;
-    TypedOperand *stack_args; //in source order: the first one sits at 16(%rbp)
+    TypedOperand *stack_args; //one per eightbyte in source order: the first one sits at 16(%rbp)
     int stack_count;
 } ClassifiedArgs;
 
+typedef enum { CLASS_INTEGER, CLASS_SSE } EightbyteClass;
+
+static AsmOperand operand_add_offset(AsmOperand op,int offset){
+    switch (op.type){
+        case AS_PSEUDO: return as_pseudo_mem(op.pseudo,offset);
+        case AS_PSEUDO_MEM: op.pseudo_mem.offset+=offset; return op;
+        case AS_MEMORY: op.memory.offset+=offset; return op;
+        case AS_DATA: op.data_offset+=offset; return op;
+        default:
+            fprintf(stderr,"Codegen Error: operand has no address\n");
+            exit(1);
+    }
+}
+
+//structure values always live in memory, addressed byte by byte
+static AsmOperand aggregate_operand(TackyVal *v){
+    return as_pseudo_mem(v->var_name,0);
+}
+
+static int is_structure_val(TackyVal *v,Symbol *symbols){
+    return v->type==TACKY_VAL_VAR && tacky_val_type(v,symbols)->kind==TYPE_STRUCTURE;
+}
+
+//8-, 4- and 1-byte moves; the fix-up pass routes memory-to-memory moves through R10
+static void copy_bytes(AsmInst **head,AsmOperand src,AsmOperand dst,int count){
+    int offset=0;
+    while (offset<count){
+        int remaining=count-offset;
+        AsmType t=remaining>=8 ? ASM_QUADWORD : remaining>=4 ? ASM_LONGWORD : ASM_BYTE;
+        append_asm(head,AS_MOV,t,0,0,operand_add_offset(src,offset),operand_add_offset(dst,offset),NULL);
+        offset+=t==ASM_QUADWORD ? 8 : t==ASM_LONGWORD ? 4 : 1;
+    }
+}
+
+//little-endian: start at the last byte and shift each one up toward its higher address
+static void copy_bytes_to_reg(AsmInst **head,AsmOperand src,AsmReg reg,int count){
+    for (int i=count-1;i>=0;i--){
+        append_asm(head,AS_MOV,ASM_BYTE,0,0,operand_add_offset(src,i),as_reg(reg),NULL);
+        if (i>0) append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_LSHIFT,0,as_imm(8),as_reg(reg),NULL);
+    }
+}
+
+static void copy_bytes_from_reg(AsmInst **head,AsmReg reg,AsmOperand dst,int count){
+    for (int i=0;i<count;i++){
+        append_asm(head,AS_MOV,ASM_BYTE,0,0,as_reg(reg),operand_add_offset(dst,i),NULL);
+        if (i<count-1) append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SHR,0,as_imm(8),as_reg(reg),NULL);
+    }
+}
+
+//moves one register-sized piece; irregular pieces go a byte at a time
+static void move_to_reg(AsmInst **head,TypedOperand piece,AsmReg reg){
+    if (piece.irregular_size) copy_bytes_to_reg(head,piece.operand,reg,piece.irregular_size);
+    else append_asm(head,AS_MOV,piece.type,0,0,piece.operand,as_reg(reg),NULL);
+}
+
+static void move_from_reg(AsmInst **head,AsmReg reg,TypedOperand piece){
+    if (piece.irregular_size) copy_bytes_from_reg(head,reg,piece.operand,piece.irregular_size);
+    else append_asm(head,AS_MOV,piece.type,0,0,as_reg(reg),piece.operand,NULL);
+}
+
+//the k-th eightbyte of a size-byte structure stored at base
+static TypedOperand eightbyte_operand(AsmOperand base,int k,int size){
+    int remaining=size-8*k;
+    TypedOperand piece={ASM_QUADWORD,operand_add_offset(base,8*k),0};
+    if (remaining==4) piece.type=ASM_LONGWORD;
+    else if (remaining==1) piece.type=ASM_BYTE;
+    else if (remaining<8) piece.irregular_size=remaining;
+    return piece;
+}
+
+/*
+An eightbyte is SSE when every scalar overlapping it is a double, INTEGER otherwise.
+Scalars are visited at their offsets through nested structures, unions and arrays,
+so a union member that puts an integer in an eightbyte makes that eightbyte INTEGER.
+*/
+static void mark_integer_eightbytes(Type *t,int offset,int *classes){
+    if (t->kind==TYPE_ARRAY){
+        int element_size=type_size(t->referenced);
+        for (unsigned long i=0;i<t->count;i++) mark_integer_eightbytes(t->referenced,offset+(int)i*element_size,classes);
+    }else if (t->kind==TYPE_STRUCTURE){
+        StructEntry *entry=complete_struct_entry(t);
+        for (int i=0;i<entry->member_count;i++) mark_integer_eightbytes(entry->members[i].type,offset+entry->members[i].offset,classes);
+    }else if (t->kind!=TYPE_DOUBLE){
+        classes[offset/8]=CLASS_INTEGER;
+    }
+}
+
+//more than 16 bytes go in memory; otherwise each eightbyte gets a class
+static StructEntry *classify_structure(Type *t){
+    StructEntry *entry=complete_struct_entry(t);
+    if (entry->classified) return entry;
+    entry->classified=1;
+    if (entry->size>16){
+        entry->in_memory=1;
+        return entry;
+    }
+    entry->class_count=(entry->size+7)/8;
+    for (int k=0;k<entry->class_count;k++) entry->classes[k]=CLASS_SSE;
+    mark_integer_eightbytes(t,0,entry->classes);
+    return entry;
+}
+
+static int returns_in_memory(Type *ret){
+    return ret->kind==TYPE_STRUCTURE && classify_structure(ret)->in_memory;
+}
+
 //split arguments (or parameters) into those passed in integer registers, XMM registers and on the stack
-static ClassifiedArgs classify_parameters(TackyVal **values,int count,Symbol *symbols){
+static ClassifiedArgs classify_parameters(TackyVal **values,int count,int return_in_memory,Symbol *symbols){
     ClassifiedArgs c={0};
-    c.stack_args=calloc(count>0 ? count : 1,sizeof(TypedOperand));
+    int int_registers=return_in_memory ? 5 : 6;
+
+    int capacity=1;
+    for (int i=0;i<count;i++){
+        Type *t=tacky_val_type(values[i],symbols);
+        capacity+=t->kind==TYPE_STRUCTURE ? (type_size(t)+7)/8 : 1;
+    }
+    c.stack_args=calloc(capacity,sizeof(TypedOperand));
 
     for (int i=0;i<count;i++){
-        TypedOperand arg={tacky_val_asm_type(values[i],symbols),convert_tacky_val(values[i])};
+        Type *t=tacky_val_type(values[i],symbols);
 
+        if (t->kind==TYPE_STRUCTURE){
+            StructEntry *entry=classify_structure(t);
+            AsmOperand base=aggregate_operand(values[i]);
+            int eightbytes=(entry->size+7)/8;
+
+            //the structure goes in registers only when all of its eightbytes fit
+            int ints=0,doubles=0;
+            for (int k=0;!entry->in_memory && k<entry->class_count;k++){
+                if (entry->classes[k]==CLASS_SSE) doubles++; else ints++;
+            }
+            if (!entry->in_memory && c.int_count+ints<=int_registers && c.double_count+doubles<=8){
+                for (int k=0;k<entry->class_count;k++){
+                    TypedOperand piece=eightbyte_operand(base,k,entry->size);
+                    if (entry->classes[k]==CLASS_SSE) c.double_args[c.double_count++]=piece.operand;
+                    else c.int_args[c.int_count++]=piece;
+                }
+            }else{
+                for (int k=0;k<eightbytes;k++) c.stack_args[c.stack_count++]=eightbyte_operand(base,k,entry->size);
+            }
+            continue;
+        }
+
+        TypedOperand arg={type_to_asm_type(t),convert_tacky_val(values[i]),0};
         if (arg.type==ASM_DOUBLE && c.double_count<8){
             c.double_args[c.double_count++]=arg.operand;
-        }else if (arg.type!=ASM_DOUBLE && c.int_count<6){
+        }else if (arg.type!=ASM_DOUBLE && c.int_count<int_registers){
             c.int_args[c.int_count++]=arg;
         }else{
             c.stack_args[c.stack_count++]=arg;
@@ -5212,24 +5352,66 @@ static ClassifiedArgs classify_parameters(TackyVal **values,int count,Symbol *sy
     return c;
 }
 
+typedef struct {
+    TypedOperand ints[2]; //from RAX, then RDX
+    int int_count;
+    AsmOperand doubles[2]; //from XMM0, then XMM1
+    int double_count;
+    int in_memory;
+} ClassifiedReturn;
+
+//scalars and structures returned in registers end up in the same shape
+static ClassifiedReturn classify_return_value(TackyVal *retval,Symbol *symbols){
+    ClassifiedReturn r={0};
+    Type *t=tacky_val_type(retval,symbols);
+    if (t->kind!=TYPE_STRUCTURE){
+        if (t->kind==TYPE_DOUBLE) r.doubles[r.double_count++]=convert_tacky_val(retval);
+        else r.ints[r.int_count++]=(TypedOperand){type_to_asm_type(t),convert_tacky_val(retval),0};
+        return r;
+    }
+
+    StructEntry *entry=classify_structure(t);
+    if (entry->in_memory){
+        r.in_memory=1;
+        return r;
+    }
+    AsmOperand base=aggregate_operand(retval);
+    for (int k=0;k<entry->class_count;k++){
+        TypedOperand piece=eightbyte_operand(base,k,entry->size);
+        if (entry->classes[k]==CLASS_SSE) r.doubles[r.double_count++]=piece.operand;
+        else r.ints[r.int_count++]=piece;
+    }
+    return r;
+}
+
+static const AsmReg INT_RETURN_REGISTERS[2]={REG_AX,REG_DX};
+
 /*
 Convert:
     FunCall(fun_name, args, dst)
 
 into:
+    optional Lea(dst, Reg(DI)) when the result returns in memory
     optional Binary(Sub, Quadword, Imm(8), Reg(SP))
     Mov(int args -> DI ... R9), Mov(double args -> XMM0 ... XMM7)
-    Push(stack arguments in reverse order)
+    Push(stack eightbytes in reverse order)
     Call(fun_name)
     optional Binary(Add, Quadword, Imm(bytes), Reg(SP))
-    Mov(AX or XMM0, dst)
+    Mov(AX, DX, XMM0, XMM1 -> dst)
 */
 static void convert_function_call(
     TackyInstruction *call,
     AsmInst **head,
     Symbol *symbols
 ){
-    ClassifiedArgs args=classify_parameters(call->args,call->arg_count,symbols);
+    ClassifiedReturn ret={0};
+    if (call->dst){
+        ret=classify_return_value(call->dst,symbols);
+        if (ret.in_memory) append_asm(head,AS_LEA,ASM_QUADWORD,0,0,aggregate_operand(call->dst),as_reg(REG_DI),NULL);
+    }
+    int first_int_register=ret.in_memory ? 1 : 0;
+
+    ClassifiedArgs args=classify_parameters(call->args,call->arg_count,ret.in_memory,symbols);
 
     //Keep the stack 16-byte aligned before CALL.
     int stack_padding=(args.stack_count % 2) ? 8 : 0;
@@ -5239,7 +5421,7 @@ static void convert_function_call(
     }
 
     for (int i=0;i<args.int_count;i++){
-        append_asm(head,AS_MOV,args.int_args[i].type,0,0,args.int_args[i].operand,as_reg(ARG_REGISTERS[i]),NULL);
+        move_to_reg(head,args.int_args[i],ARG_REGISTERS[first_int_register+i]);
     }
 
     for (int i=0;i<args.double_count;i++){
@@ -5248,10 +5430,15 @@ static void convert_function_call(
 
     //Stack arguments are pushed right-to-left.
     for (int i=args.stack_count-1;i>=0;i--){
-        AsmOperand arg=args.stack_args[i].operand;
-        AsmType arg_type=args.stack_args[i].type;
+        TypedOperand piece=args.stack_args[i];
+        AsmOperand arg=piece.operand;
+        AsmType arg_type=piece.type;
 
-        if (arg.type==AS_IMM || arg.type==AS_REG || (arg_type!=ASM_LONGWORD && arg_type!=ASM_BYTE)){
+        if (piece.irregular_size){
+            //every eightbyte gets a full 8-byte slot, but only its own bytes may be read
+            append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SUB,0,as_imm(8),as_reg(REG_SP),NULL);
+            copy_bytes(head,arg,as_memory(REG_SP,0),piece.irregular_size);
+        }else if (arg.type==AS_IMM || arg.type==AS_REG || (arg_type!=ASM_LONGWORD && arg_type!=ASM_BYTE)){
             append_asm(head,AS_PUSH,ASM_QUADWORD,0,0,arg,NO_OPERAND,NULL);
         }else{
             /*
@@ -5271,18 +5458,8 @@ static void convert_function_call(
     }
     free(args.stack_args);
 
-    if (!call->dst) return;
-    AsmType dst_type=tacky_val_asm_type(call->dst,symbols);
-    append_asm(
-        head,
-        AS_MOV,
-        dst_type,
-        0,
-        0,
-        as_reg(dst_type==ASM_DOUBLE ? REG_XMM0 : REG_AX),
-        convert_tacky_val(call->dst),
-        NULL
-    );
+    for (int i=0;i<ret.int_count;i++) move_from_reg(head,INT_RETURN_REGISTERS[i],ret.ints[i]);
+    for (int i=0;i<ret.double_count;i++) append_asm(head,AS_MOV,ASM_DOUBLE,0,0,as_reg(DOUBLE_ARG_REGISTERS[i]),ret.doubles[i],NULL);
 }
 
 //comisd val against 0.0 in XMM0; a NaN val sets PF (and ZF, CF)
@@ -5393,20 +5570,33 @@ static void convert_double_to_uint(TackyInstruction *curr,AsmInst **head,Symbol 
     append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,end);
 }
 
+//set while converting a function whose return value goes through the address saved at -8(%rbp)
+static int current_return_in_memory=0;
+
+static void convert_return(TackyVal *val,AsmInst **head,Symbol *symbols){
+    if (current_return_in_memory){
+        //the ABI hands the address back in RAX, also when the function falls off its end
+        append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_memory(REG_BP,-8),as_reg(REG_AX),NULL);
+        if (val && is_structure_val(val,symbols)){
+            copy_bytes(head,aggregate_operand(val),as_memory(REG_AX,0),type_size(tacky_val_type(val,symbols)));
+        }
+    }else if (val){
+        ClassifiedReturn ret=classify_return_value(val,symbols);
+        for (int i=0;i<ret.int_count;i++) move_to_reg(head,ret.ints[i],INT_RETURN_REGISTERS[i]);
+        for (int i=0;i<ret.double_count;i++) append_asm(head,AS_MOV,ASM_DOUBLE,0,0,ret.doubles[i],as_reg(DOUBLE_ARG_REGISTERS[i]),NULL);
+    }
+    append_asm(head,AS_RET,0,0,0,NO_OPERAND,NO_OPERAND,NULL);
+}
+
 static void convert_tacky_instruction(
     TackyInstruction *curr,
     AsmInst **head,
     Symbol *symbols
 ){
     switch (curr->type){
-        case TACKY_INST_RETURN: {
-            if (curr->src){
-                AsmType t=tacky_val_asm_type(curr->src,symbols);
-                append_asm(head,AS_MOV,t,0,0,convert_tacky_val(curr->src),as_reg(t==ASM_DOUBLE ? REG_XMM0 : REG_AX),NULL);
-            }
-            append_asm(head,AS_RET,0,0,0,NO_OPERAND,NO_OPERAND,NULL);
+        case TACKY_INST_RETURN:
+            convert_return(curr->src,head,symbols);
             break;
-        }
 
         case TACKY_INST_SIGN_EXTEND:
         case TACKY_INST_ZERO_EXTEND: {
@@ -5421,6 +5611,10 @@ static void convert_tacky_instruction(
             break;
 
         case TACKY_INST_COPY:
+            if (is_structure_val(curr->src,symbols)){
+                copy_bytes(head,aggregate_operand(curr->src),aggregate_operand(curr->dst),type_size(tacky_val_type(curr->src,symbols)));
+                break;
+            }
             append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
             break;
 
@@ -5552,11 +5746,19 @@ static void convert_tacky_instruction(
         //AX holds the pointer: fix-up rewrites these moves with R10, R11 and XMM14
         case TACKY_INST_LOAD:
             append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
+            if (is_structure_val(curr->dst,symbols)){
+                copy_bytes(head,as_memory(REG_AX,0),aggregate_operand(curr->dst),type_size(tacky_val_type(curr->dst,symbols)));
+                break;
+            }
             append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_memory(REG_AX,0),convert_tacky_val(curr->dst),NULL);
             break;
 
         case TACKY_INST_STORE:
             append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->dst),as_reg(REG_AX),NULL);
+            if (is_structure_val(curr->src,symbols)){
+                copy_bytes(head,aggregate_operand(curr->src),as_memory(REG_AX,0),type_size(tacky_val_type(curr->src,symbols)));
+                break;
+            }
             append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),as_memory(REG_AX,0),NULL);
             break;
 
@@ -5577,15 +5779,27 @@ static void convert_tacky_instruction(
             append_asm(head,AS_LEA,ASM_QUADWORD,0,0,as_indexed(REG_AX,REG_DX,scale),convert_tacky_val(curr->dst),NULL);
             break;
         }
-        case TACKY_INST_COPY_TO_OFFSET:
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),as_pseudo_mem(curr->dst->var_name,curr->offset),NULL);
-            break;
-        case TACKY_INST_GET_ADDRESS: {
-            Symbol *obj=symbol_find(symbols,curr->src->var_name);
-            AsmOperand src=obj->type->kind==TYPE_ARRAY ? as_pseudo_mem(curr->src->var_name,0) : convert_tacky_val(curr->src);
-            append_asm(head,AS_LEA,ASM_QUADWORD,0,0,src,convert_tacky_val(curr->dst),NULL);
+        case TACKY_INST_COPY_TO_OFFSET: {
+            AsmOperand dst=as_pseudo_mem(curr->dst->var_name,curr->offset);
+            if (is_structure_val(curr->src,symbols)){
+                copy_bytes(head,aggregate_operand(curr->src),dst,type_size(tacky_val_type(curr->src,symbols)));
+                break;
+            }
+            append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),dst,NULL);
             break;
         }
+        case TACKY_INST_COPY_FROM_OFFSET: {
+            AsmOperand src=as_pseudo_mem(curr->src->var_name,curr->offset);
+            if (is_structure_val(curr->dst,symbols)){
+                copy_bytes(head,src,aggregate_operand(curr->dst),type_size(tacky_val_type(curr->dst,symbols)));
+                break;
+            }
+            append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,src,convert_tacky_val(curr->dst),NULL);
+            break;
+        }
+        case TACKY_INST_GET_ADDRESS:
+            append_asm(head,AS_LEA,ASM_QUADWORD,0,0,as_pseudo_mem(curr->src->var_name,0),convert_tacky_val(curr->dst),NULL);
+            break;
     }
 }
 
@@ -5614,10 +5828,16 @@ static AsmFunc *convert_tacky_function(TackyFunction *tacky_fn,Symbol *symbols){
     for (int i=0;i<tacky_fn->param_count;i++){
         params[i]=tacky_val_var(tacky_fn->params[i]);
     }
-    ClassifiedArgs args=classify_parameters(params,tacky_fn->param_count,symbols);
+
+    current_return_in_memory=returns_in_memory(variable_type(symbols,tacky_fn->name)->ret);
+    if (current_return_in_memory){
+        append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_reg(REG_DI),as_memory(REG_BP,-8),NULL);
+    }
+    int first_int_register=current_return_in_memory ? 1 : 0;
+    ClassifiedArgs args=classify_parameters(params,tacky_fn->param_count,current_return_in_memory,symbols);
 
     for (int i=0;i<args.int_count;i++){
-        append_asm(head,AS_MOV,args.int_args[i].type,0,0,as_reg(ARG_REGISTERS[i]),args.int_args[i].operand,NULL);
+        move_from_reg(head,ARG_REGISTERS[first_int_register+i],args.int_args[i]);
     }
 
     for (int i=0;i<args.double_count;i++){
@@ -5625,7 +5845,10 @@ static AsmFunc *convert_tacky_function(TackyFunction *tacky_fn,Symbol *symbols){
     }
 
     for (int i=0;i<args.stack_count;i++){
-        append_asm(head,AS_MOV,args.stack_args[i].type,0,0,as_memory(REG_BP,16+8*i),args.stack_args[i].operand,NULL);
+        TypedOperand piece=args.stack_args[i];
+        AsmOperand slot=as_memory(REG_BP,16+8*i);
+        if (piece.irregular_size) copy_bytes(head,slot,piece.operand,piece.irregular_size);
+        else append_asm(head,AS_MOV,piece.type,0,0,slot,piece.operand,NULL);
     }
     free(args.stack_args);
 
@@ -5652,16 +5875,19 @@ static AsmSymbol *build_backend_symbols(Symbol *symbols){
         if (entry->type->kind==TYPE_FUNCTION){
             asm_entry->kind=ASM_SYMBOL_FUN;
             asm_entry->defined=entry->defined;
+            Type *ret=entry->type->ret;
+            asm_entry->return_on_stack=is_complete(ret) && returns_in_memory(ret);
         }else{
             asm_entry->kind=ASM_SYMBOL_OBJ;
             if (entry->attr_type==SYMBOL_ATTR_STATIC && entry->init.type==INITIAL_NONE){
                 asm_entry->asm_type=ASM_LONGWORD; asm_entry->alignment=1;
             }else{
-                asm_entry->asm_type=entry->type->kind==TYPE_ARRAY ? ASM_LONGWORD : type_to_asm_type(entry->type);
+                int aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
+                asm_entry->asm_type=aggregate ? ASM_LONGWORD : type_to_asm_type(entry->type);
                 asm_entry->byte_size=type_size(entry->type);
                 asm_entry->alignment=variable_alignment(entry->type);
             }
-            asm_entry->is_aggregate=entry->type->kind==TYPE_ARRAY;
+            asm_entry->is_aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
             asm_entry->is_static=(entry->attr_type==SYMBOL_ATTR_STATIC || entry->attr_type==SYMBOL_ATTR_CONSTANT);
             asm_entry->is_constant=entry->attr_type==SYMBOL_ATTR_CONSTANT;
         }
@@ -5804,7 +6030,9 @@ static int is_large_imm(AsmOperand op){
 static void replace_pseudos(AsmFunc *fn,AsmSymbol *symbols){
     MapEntry map[1000];
     int map_size=0;
-    int stack_bytes=0;
+    AsmSymbol *function=asm_symbol_find(symbols,fn->name);
+    //-8(%rbp) holds the address the return value is copied to
+    int stack_bytes=function && function->return_on_stack ? 8 : 0;
 
     /*
     Replace every pseudoregister in this function with its own stack slot,
@@ -5845,6 +6073,7 @@ static void replace_pseudos(AsmFunc *fn,AsmSymbol *symbols){
                 if (sym->is_static){
                     ops[i]->type=AS_DATA;
                     ops[i]->data_name=object_name;
+                    ops[i]->data_offset=object_offset;
                     continue;
                 }
 
@@ -6168,11 +6397,21 @@ static TackyVal *emit_tacky_cast(
     return dst;
 }
 
-//val is the variable itself, or the pointer value when is_deref
+typedef enum {
+    LVALUE_PLAIN, //val is the object itself
+    LVALUE_DEREF, //val points to the object
+    LVALUE_SUBOBJECT //the object sits offset bytes into the aggregate variable base
+} TackyLvalueKind;
+
 typedef struct {
-    TackyVal *val;
-    int is_deref;
+    TackyLvalueKind kind;
+    TackyVal *val; //PLAIN, DEREF
+    char *base; //SUBOBJECT
+    int offset; //SUBOBJECT
 } TackyLvalue;
+
+static TackyLvalue plain_lvalue(TackyVal *val){ return (TackyLvalue){LVALUE_PLAIN,val,NULL,0}; }
+static TackyLvalue deref_lvalue(TackyVal *ptr){ return (TackyLvalue){LVALUE_DEREF,ptr,NULL,0}; }
 
 TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list);
 
@@ -6230,33 +6469,94 @@ static TackyVal *emit_tacky_binary(
     return dst;
 }
 
+//ptr + offset bytes, as a new char-scaled pointer temporary
+static TackyVal *emit_byte_offset(TackyInstruction **inst_list,TackyVal *ptr,int offset,Type *pointer_type){
+    if (offset==0) return ptr;
+    TackyVal *dst=make_tacky_variable(pointer_type);
+    TackyInstruction *add=calloc(1,sizeof(TackyInstruction));
+    add->type=TACKY_INST_ADD_PTR;
+    add->src=ptr;
+    add->src2=tacky_val_constant(make_const(type_long(),offset));
+    add->scale=1;
+    add->dst=dst;
+    append_tacky_inst(inst_list,add);
+    return dst;
+}
+
+static int member_offset(Type *structure,const char *name){
+    return member_find(complete_struct_entry(structure),name)->offset;
+}
+
 TackyLvalue gen_tacky_lvalue(Exp *e,TackyInstruction **inst_list){
-    if (e->type==EXP_STRING) return (TackyLvalue){tacky_val_var(e->string.name),0};
-    if (e->type==EXP_SUBSCRIPT){
-        Exp *ptr=e->subscript.left,*idx=e->subscript.right;
-        if (!is_pointer(ptr->exp_type)){ Exp *swap=ptr; ptr=idx; idx=swap; }
-        TackyVal *p=gen_tacky_exp(ptr,inst_list),*i=gen_tacky_exp(idx,inst_list);
-        return (TackyLvalue){emit_tacky_binary(inst_list,BINARY_ADD,p,i,ptr->exp_type,idx->exp_type,ptr->exp_type),1};
+    switch (e->type){
+        case EXP_STRING:
+            return plain_lvalue(tacky_val_var(e->string.name));
+        case EXP_VAR:
+            return plain_lvalue(tacky_val_var(e->var_name));
+        case EXP_SUBSCRIPT: {
+            Exp *ptr=e->subscript.left,*idx=e->subscript.right;
+            if (!is_pointer(ptr->exp_type)){ Exp *swap=ptr; ptr=idx; idx=swap; }
+            TackyVal *p=gen_tacky_exp(ptr,inst_list),*i=gen_tacky_exp(idx,inst_list);
+            return deref_lvalue(emit_tacky_binary(inst_list,BINARY_ADD,p,i,ptr->exp_type,idx->exp_type,ptr->exp_type));
+        }
+        case EXP_DEREFERENCE:
+            return deref_lvalue(gen_tacky_exp(e->deref.exp,inst_list));
+        case EXP_DOT: {
+            int offset=member_offset(e->member.exp->exp_type,e->member.name);
+            TackyLvalue inner=gen_tacky_lvalue(e->member.exp,inst_list);
+            switch (inner.kind){
+                case LVALUE_PLAIN:
+                    return (TackyLvalue){LVALUE_SUBOBJECT,NULL,inner.val->var_name,offset};
+                case LVALUE_SUBOBJECT:
+                    inner.offset+=offset;
+                    return inner;
+                case LVALUE_DEREF:
+                    return deref_lvalue(emit_byte_offset(inst_list,inner.val,offset,make_pointer_type(e->exp_type)));
+            }
+            break;
+        }
+        case EXP_ARROW: {
+            int offset=member_offset(e->member.exp->exp_type->referenced,e->member.name);
+            TackyVal *ptr=gen_tacky_exp(e->member.exp,inst_list);
+            return deref_lvalue(emit_byte_offset(inst_list,ptr,offset,make_pointer_type(e->exp_type)));
+        }
+        default:
+            break;
     }
-    if (e->type==EXP_DEREFERENCE){
-        return (TackyLvalue){gen_tacky_exp(e->deref.exp,inst_list),1};
-    }
-    return (TackyLvalue){tacky_val_var(e->var_name),0};
+    //not an lvalue, e.g. a structure returned by a call: its value is the object
+    return plain_lvalue(gen_tacky_exp(e,inst_list));
+}
+
+static void emit_copy_offset(TackyInstruction **inst_list,TackyInstType type,TackyVal *src,TackyVal *dst,int offset){
+    TackyInstruction *copy=calloc(1,sizeof(TackyInstruction));
+    copy->type=type;
+    copy->src=src;
+    copy->dst=dst;
+    copy->offset=offset;
+    append_tacky_inst(inst_list,copy);
 }
 
 TackyVal *emit_lvalue_load(TackyLvalue lv,Type *t,TackyInstruction **inst_list){
-    if (!lv.is_deref){
+    if (lv.kind==LVALUE_PLAIN){
         return lv.val;
     }
 
     TackyVal *dst=make_tacky_variable(t);
-    emit_tacky_src_dst(inst_list,TACKY_INST_LOAD,lv.val,dst);
+    if (lv.kind==LVALUE_DEREF){
+        emit_tacky_src_dst(inst_list,TACKY_INST_LOAD,lv.val,dst);
+    }else{
+        emit_copy_offset(inst_list,TACKY_INST_COPY_FROM_OFFSET,tacky_val_var(lv.base),dst,lv.offset);
+    }
     return dst;
 }
 
 //returns the value of the assignment expression
 TackyVal *emit_lvalue_store(TackyLvalue lv,TackyVal *v,TackyInstruction **inst_list){
-    emit_tacky_src_dst(inst_list,lv.is_deref ? TACKY_INST_STORE : TACKY_INST_COPY,v,lv.val);
+    switch (lv.kind){
+        case LVALUE_PLAIN: emit_tacky_src_dst(inst_list,TACKY_INST_COPY,v,lv.val); break;
+        case LVALUE_DEREF: emit_tacky_src_dst(inst_list,TACKY_INST_STORE,v,lv.val); break;
+        case LVALUE_SUBOBJECT: emit_copy_offset(inst_list,TACKY_INST_COPY_TO_OFFSET,v,tacky_val_var(lv.base),lv.offset); break;
+    }
     return v;
 }
 
@@ -6426,19 +6726,20 @@ TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
 
         return emit_lvalue_store(lv,rhs_val,inst_list);
     }
-    else if (e->type==EXP_DEREFERENCE || e->type==EXP_SUBSCRIPT){
+    else if (e->type==EXP_DEREFERENCE || e->type==EXP_SUBSCRIPT || e->type==EXP_DOT || e->type==EXP_ARROW){
         return emit_lvalue_load(gen_tacky_lvalue(e,inst_list),e->exp_type,inst_list);
     }
     else if (e->type==EXP_ADDR_OF){
         TackyLvalue lv=gen_tacky_lvalue(e->addr_of.exp,inst_list);
         //&*p is p: neither operator is evaluated
-        if (lv.is_deref){
+        if (lv.kind==LVALUE_DEREF){
             return lv.val;
         }
 
         TackyVal *dst=make_tacky_variable(e->exp_type);
-        emit_tacky_src_dst(inst_list,TACKY_INST_GET_ADDRESS,lv.val,dst);
-        return dst;
+        TackyVal *object=lv.kind==LVALUE_PLAIN ? lv.val : tacky_val_var(lv.base);
+        emit_tacky_src_dst(inst_list,TACKY_INST_GET_ADDRESS,object,dst);
+        return lv.kind==LVALUE_SUBOBJECT ? emit_byte_offset(inst_list,dst,lv.offset,e->exp_type) : dst;
     }
     else if (e->type==EXP_UNARY){
         //deal with inner expression first,get sorce operator
@@ -6811,6 +7112,9 @@ static void gen_tacky_initializer(Initializer *init,char *name,int offset,int ag
             copy->src=tacky_val_constant(make_const(init->type->referenced,value));
             copy->dst=tacky_val_var(name); append_tacky_inst(list,copy);
         }
+    }else if (init->compound && init->type->kind==TYPE_STRUCTURE){
+        StructEntry *entry=complete_struct_entry(init->type);
+        for (int i=0;i<init->count;i++) gen_tacky_initializer(init->items[i],name,offset+entry->members[i].offset,1,list);
     }else if (init->compound){
         int step=type_size(init->type->referenced);
         for (int i=0;i<init->count;i++) gen_tacky_initializer(init->items[i],name,offset+i*step,1,list);
@@ -6823,7 +7127,7 @@ static void gen_tacky_initializer(Initializer *init,char *name,int offset,int ag
 }
 
 void gen_tacky_decl(VariableDeclaration *decl,TackyInstruction **inst_list){
-    if (decl && decl->storage_class==STORAGE_NONE && decl->init) gen_tacky_initializer(decl->init,decl->name,0,decl->var_type->kind==TYPE_ARRAY,inst_list);
+    if (decl && decl->storage_class==STORAGE_NONE && decl->init) gen_tacky_initializer(decl->init,decl->name,0,decl->init->compound || decl->var_type->kind==TYPE_ARRAY,inst_list);
 }
 
 void gen_tacky_block_items(BlockItem **items,int count,TackyInstruction **inst_list){
@@ -7071,11 +7375,9 @@ static AsmSymbol *emit_symbols=NULL;
 
 static void emit_data_op(AsmOperand op,FILE *out){
     AsmSymbol *entry=asm_symbol_find(emit_symbols,op.data_name);
-    if (entry && entry->is_constant){
-        fprintf(out,".L%s(%%rip)",op.data_name);
-    }else{
-        fprintf(out,SYMBOL_PREFIX "%s(%%rip)",op.data_name);
-    }
+    fprintf(out,entry && entry->is_constant ? ".L%s" : SYMBOL_PREFIX "%s",op.data_name);
+    if (op.data_offset) fprintf(out,"%+d",op.data_offset);
+    fprintf(out,"(%%rip)");
 }
 
 static const char *xmm_name(AsmReg reg){
