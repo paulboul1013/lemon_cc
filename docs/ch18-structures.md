@@ -13,7 +13,7 @@
 
 本章最難的部分在後端：structure 要先切成 **eightbyte**，每塊分到 INTEGER、SSE 或 MEMORY 類別，再決定走一般暫存器、XMM 暫存器還是記憶體。
 
-> 本篇依原書第 18 章、印刷頁 485–554 整理。目前 lemon_cc 支援到第 17 章，本篇記錄本章規則與實作方向，不表示 `main.c` 已完成這些功能。
+> 本篇依原書第 18 章、印刷頁 485–554 整理。lemon_cc 已實作本章與 union extra credit，實作時與書上不同的地方見第 12.3 節。
 
 ---
 
@@ -834,7 +834,7 @@ asm_symtab_entry = ObjEntry(assembly_type, bool is_static, bool is_constant)
 
 ### 12.2 接到目前專案時要改哪些地方
 
-以下是依現有第 17 章架構整理的實作方向，不是已完成的改動清單：
+以下是依第 17 章架構整理的實作方向，實作時大致照這個表進行：
 
 | 階段 | 要延伸的內容 |
 |---|---|
@@ -847,12 +847,26 @@ asm_symtab_entry = ObjEntry(assembly_type, bool is_static, bool is_constant)
 | Assembly generation | `ByteArray` 支援 structure；`copy_bytes`；`classify_structure`、`get_eightbyte_type`、`classify_return_value`；`classify_parameters`、`convert_function_call`、參數設定、`Return` 支援 eightbyte 與隱藏的 RDI |
 | Assembly AST 與輸出 | `AS_DATA` 加 offset；`Shl`、`ShrTwoOp`；backend symbol table 的 `return_on_stack`；pseudo replacement 保留 `-8(%rbp)` |
 
+### 12.3 lemon_cc 實作與書上的差異
+
+| 項目 | 書上 | lemon_cc |
+|---|---|---|
+| Structure tag map | 另開一張 map | 放進既有的 `IdentifierMap`，用 namespace 旗標區分，scope 複製沿用原本的程式 |
+| 不規則大小的 eightbyte | 組語型別 `ByteArray(n, 8)` | `TypedOperand.irregular_size`，不新增組語型別 |
+| `Shl`、`ShrTwoOp` | 新增兩個組語運算子 | 沿用既有的左移與邏輯右移（輸出 `sal`、`shr`；`sal` 與 `shl` 是同一條指令） |
+| eightbyte 分類 | 只看第一個與最後一個純量 | 攤平所有純量並記下 offset，逐塊判斷；struct 與 union 共用 |
+| 型別對齊 | 一個 `alignment` | 拆成 `type_alignment`（型別本身）與 `variable_alignment`（16 bytes 以上的陣列變數改成 16 對齊） |
+| 陣列參數轉成指標 | parser | 移到 type checker，因為 parse 時 type table 還是空的，`struct s arr[3]` 參數會被誤判成 incomplete |
+| `#include "file"` | 書附測試的標頭裡有 structure 定義 | lexer 依引用檔所在的目錄讀入標頭並就地 lex；`#include <...>` 與其他指令照舊略過。沒有 include guard，同一個標頭引入兩次會重複定義 |
+| 走記憶體回傳但沒寫 `return` 的函式 | 未提 | `Return` 一律從 `-8(%rbp)` 載入 RAX，函式結尾自動補上的 `Return` 不會留下垃圾值 |
+
 ---
 
 ## 13. 用完整例子核對語意
 
 ```c
-#include <stdlib.h>
+void *malloc(unsigned long size);
+void free(void *ptr);
 
 struct example { int member1; double member2; char array[3]; };
 struct inner { char c; int i; };
@@ -896,7 +910,7 @@ int main(void) {
 | `copy.array[2] - 'c'` | 0 | 成員陣列跟著整個 structure 一起複製 |
 | `result` | 50 | 24 + 12 + 5 + 7 + 2 + 0 |
 
-此例已用系統 GCC 13.3 以 `-std=c17 -Wall -Wextra -Werror -pedantic` 編譯，結束碼 50。目前 lemon_cc（第 17 章）以 `Lexer Error: Invalid character '.'` 拒絕本例，這是預期中的結果。
+lemon_cc 沒有前處理器，會略過 `#include <...>`，所以本例自行宣告 `malloc` 與 `free`。此例用系統 GCC 13.3 以 `-std=c17 -Wall -Wextra -Werror -pedantic` 編譯，結束碼 50；用 lemon_cc 編譯，結束碼也是 50。第 17 章的 lemon_cc 則以 `Lexer Error: Invalid character '.'` 拒絕本例。
 
 ---
 
