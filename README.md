@@ -6,18 +6,26 @@
 
 ## 建置與使用
 
+C 前端產生 QBE IR，由 QBE 輸出組語，再交給 GCC 組譯及連結。需要 GCC 和支援聚合型別與 `blit` 的 QBE。執行時先選用環境變數 `QBE` 指定的執行檔，其次在 `PATH` 尋找 `qbe`。建置時若已有相鄰的 `../qbe/qbe`，也會把它記為備用路徑。
+
 ```sh
 make
 ./main file.c        # 在 file.c 旁產生執行檔 file
 ./main -S file.c     # 只輸出組語 file.s
-./main --lex|--parse|--validate|--tacky|--codegen file.c   # 只跑到某個階段
+./main -c file.c     # 只輸出目的檔 file.o
+./main --qbe file.c > file.ssa  # 輸出 QBE IR（--tacky 也會輸出 QBE IR）
+./main --codegen file.c        # 執行 QBE 並檢查是否成功，不保留組語
+./main --validate file.c       # 只跑到語意檢查
 python3 tests/ch15_regressions.py ./main  # 第十五章補充回歸測試
 python3 tests/ch16_regressions.py ./main  # 第十六章補充回歸與 GCC 呼叫互通測試
 python3 tests/ch17_regressions.py ./main  # 第十七章 void、void 指標與 sizeof 回歸測試
 python3 tests/ch18_regressions.py ./main  # 第十八章 structure、union 與 GCC 傳值互通測試
+python3 tests/qbe_backend.py ./main       # QBE IR 與編譯器命令列測試
 ```
 
 ## 各章筆記
+
+各章筆記記錄原本的 TACKY 與 x86-64 後端實作。
 
 | 章節 | 筆記 |
 |---|---|

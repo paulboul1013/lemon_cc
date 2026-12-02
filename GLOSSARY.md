@@ -68,7 +68,7 @@ _Avoid_: 未定義型別
 _Avoid_: symbol table（那張表記函式與變數）
 
 **Subobject**:
-aggregate object 裡從某個 byte offset 開始的部分，例如成員或陣列元素。TACKY 用 `CopyToOffset`、`CopyFromOffset` 存取。
+aggregate object 裡從某個 byte offset 開始的部分，例如成員或陣列元素。QBE 後端用基底位址加 byte offset 存取。
 
 **Eightbyte**:
 System V 呼叫慣例把 structure 切成的 8-byte 區塊，最後一塊可能較短。每塊分為 INTEGER、SSE 或 MEMORY 類別，決定它走一般暫存器、XMM 暫存器還是記憶體。

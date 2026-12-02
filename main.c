@@ -3,6 +3,10 @@
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 //define Token type
 typedef  enum{
@@ -621,12 +625,12 @@ typedef struct Statement{
         Exp *value_exp; //origin case expresion
         long value;     // converted to the switch control's type after type checking
         struct Statement *body;
-        char *case_label; // TACKY or asm use inner label
+        char *case_label; // internal label for QBE lowering
     } case_stmt;
 
     struct {
         struct Statement *body;
-        char *default_label; // TACKY or asm use inner label
+        char *default_label; // internal label for QBE lowering
     } default_stmt;
 
 
@@ -854,254 +858,60 @@ BinaryOpType compound_token_to_binary_op(TokenType type){
     }
 }
 
-//condition code
+//The lowering routines pass one operation at a time to the QBE emitter.
 typedef enum {
-    COND_E,COND_NE,COND_G,COND_GE,COND_L,COND_LE,
-    COND_A,COND_AE,COND_B,COND_BE,
-    COND_P,COND_NP //parity: set when comisd sees a NaN
-} CondCode;
-
-//Asm AST Node
-typedef enum {
-    AS_MOV,
-    AS_MOVSX, // sign extend src_type to asm_type
-    AS_MOVZX, // zero extend src_type to asm_type
-    AS_NEG,
-    AS_NOT,
-    AS_RET,
-    AS_PUSH,             //  push an argument
-    AS_CALL,             //  call function
-    AS_BINARY, //for add,sub,mult
-    AS_IDIV, //div and get remainder
-    AS_DIV, //unsigned div
-    AS_CDQ, //sign extend EAX to EDX
-    AS_CMP, //cmpl
-    AS_CVTTSD2SI, //double to signed integer; asm_type is the destination's
-    AS_CVTSI2SD, //signed integer to double; asm_type is the source's
-    AS_JMP, // jmp
-    AS_JMP_CC, // setCC
-    AS_SET_CC, // label:
-    AS_LABEL,
-    AS_LEA // load effective address
-} AsmInstType;
-
-
-
-typedef enum {
-    AS_IMM, //immediate value
-    AS_REG, // register
-    AS_PSEUDO,
-    AS_PSEUDO_MEM,
-    AS_INDEXED, //virtual register (tmp.0)
-    AS_MEMORY, // base register plus offset: -4(%rbp), 16(%rbp), (%rax)
-    AS_DATA // static storage, foo(%rip)
-} AsmOpType;
-
-//emission picks the 8/32/64-bit name from the operand size
-typedef enum{
-    REG_AX,
-    REG_CX,  //for shift and fourth argument
-    REG_DX,  //for idiv and third argument
-    REG_DI,  //  first argument
-    REG_SI,  //  second argument
-    REG_R8,  //  fifth argument
-    REG_R9,  //  sixth argument
-    REG_R10, //for source operand fix-up
-    REG_R11, //for destination operand fix-up
-    REG_SP,
-    REG_BP,
-    REG_XMM0, REG_XMM1, REG_XMM2, REG_XMM3, //double arguments and return value
-    REG_XMM4, REG_XMM5, REG_XMM6, REG_XMM7,
-    REG_XMM14, //for double source operand fix-up
-    REG_XMM15  //for double destination operand fix-up
-} AsmReg;
-
-typedef enum {
-    ASM_BYTE,
-    ASM_LONGWORD,
-    ASM_QUADWORD,
-    ASM_DOUBLE
-} AsmType;
+    LOWER_VALUE_CONSTANT,
+    LOWER_VALUE_VAR
+} LoweredValueKind;
 
 typedef struct {
-    AsmOpType type;
-    union {
-        long imm;
-        AsmReg reg;
-        char *pseudo;
-        struct { char *name; int offset; } pseudo_mem;
-        struct { AsmReg base,index; int scale; } indexed;
-        struct {
-            AsmReg base;
-            int offset;
-        } memory;
-        char *data_name;
-    };
-    int data_offset; //AS_DATA: name+data_offset(%rip)
-} AsmOperand;
-
-typedef struct AsmInst {
-    AsmInstType type;
-    AsmType src_type; //extension source size
-    AsmType asm_type; //operand size of Mov/Unary/Binary/Cmp/Idiv/Cdq
-    BinaryOpType binary_op;
-    CondCode cond;
-    AsmOperand src;
-    AsmOperand dst;
-    char *label; //for JMP/JmpCC/LABEL/CALL
-    struct AsmInst *next;
-} AsmInst;
-
-typedef struct {
-    char *name;
-    int global;
-    AsmInst *instructions;
-    int stack_size; //  stack size belongs to each function
-} AsmFunc;
-
-typedef struct {
-    char *name;
-    int global;
-    int alignment;
-    StaticInitList init;
-} AsmStaticVariable;
-
-//read-only constant, emitted under a local label
-typedef struct {
-    char *name;
-    int alignment;
-    StaticInit init;
-} AsmStaticConstant;
-
-typedef enum {
-    ASM_TOP_FUNCTION,
-    ASM_TOP_STATIC_VARIABLE,
-    ASM_TOP_STATIC_CONSTANT
-} AsmTopLevelType;
-
-typedef struct {
-    AsmTopLevelType type;
-    union {
-        AsmFunc *function;
-        AsmStaticVariable *static_variable;
-        AsmStaticConstant *static_constant;
-    };
-} AsmTopLevel;
-
-//backend symbol table entry: ObjEntry(asm_type, is_static, is_constant) | FunEntry(defined)
-typedef enum {
-    ASM_SYMBOL_OBJ,
-    ASM_SYMBOL_FUN
-} AsmSymbolKind;
-
-typedef struct AsmSymbol {
-    char *name;
-    AsmSymbolKind kind;
-    AsmType asm_type; //ObjEntry
-    int byte_size,alignment,is_aggregate;
-    int is_static;    //ObjEntry
-    int is_constant;  //ObjEntry: a StaticConstant, emitted with a local label
-    int defined;      //FunEntry
-    int return_on_stack; //FunEntry: the caller passes the return value's address in RDI
-    struct AsmSymbol *next;
-} AsmSymbol;
-
-typedef struct {
-    AsmTopLevel **top_levels;
-    int top_level_count;
-    AsmSymbol *symbols;
-} AsmProg;
-
-
-//TACKY IR ddefine
-typedef enum {
-    TACKY_VAL_CONSTANT,
-    TACKY_VAL_VAR
-} TackyValType;
-
-typedef struct {
-    TackyValType type;
+    LoweredValueKind type;
     union {
         Const constant;
         char *var_name;
     };
-} TackyVal;
+} LoweredValue;
 
 typedef enum {
-    TACKY_INST_RETURN,
-    TACKY_INST_SIGN_EXTEND,
-    TACKY_INST_ZERO_EXTEND,
-    TACKY_INST_TRUNCATE,
-    TACKY_INST_DOUBLE_TO_INT,
-    TACKY_INST_DOUBLE_TO_UINT,
-    TACKY_INST_INT_TO_DOUBLE,
-    TACKY_INST_UINT_TO_DOUBLE,
-    TACKY_INST_UNARY,
-    TACKY_INST_BINARY,
-    TACKY_INST_COPY,
-    TACKY_INST_JUMP,
-    TACKY_INST_JZ,
-    TACKY_INST_JNZ,
-    TACKY_INST_LABEL,
-    TACKY_INST_FUN_CALL,
-    TACKY_INST_LOAD, // dst = *src
-    TACKY_INST_STORE, // *dst = src
-    TACKY_INST_GET_ADDRESS, // dst = &src
-    TACKY_INST_ADD_PTR,
-    TACKY_INST_COPY_TO_OFFSET, // dst[offset] = src
-    TACKY_INST_COPY_FROM_OFFSET // dst = src[offset]
-} TackyInstType;
+    LOWER_RETURN,
+    LOWER_SIGN_EXTEND,
+    LOWER_ZERO_EXTEND,
+    LOWER_TRUNCATE,
+    LOWER_DOUBLE_TO_INT,
+    LOWER_DOUBLE_TO_UINT,
+    LOWER_INT_TO_DOUBLE,
+    LOWER_UINT_TO_DOUBLE,
+    LOWER_UNARY,
+    LOWER_BINARY,
+    LOWER_COPY,
+    LOWER_JUMP,
+    LOWER_JZ,
+    LOWER_JNZ,
+    LOWER_LABEL,
+    LOWER_FUN_CALL,
+    LOWER_LOAD, // dst = *src
+    LOWER_STORE, // *dst = src
+    LOWER_GET_ADDRESS, // dst = &src
+    LOWER_ADD_PTR,
+    LOWER_COPY_TO_OFFSET, // dst[offset] = src
+    LOWER_COPY_FROM_OFFSET // dst = src[offset]
+} LoweringOp;
 
-typedef struct TackyInstruction{
-    TackyInstType type;
+typedef struct LoweringOperation{
+    LoweringOp type;
     UnaryOpType unary_op;
     BinaryOpType binary_op;
-    TackyVal *src;
-    TackyVal *src2;
-    TackyVal *dst;
+    LoweredValue *src;
+    LoweredValue *src2;
+    LoweredValue *dst;
     int scale,offset;
     char *label_name;
 
     char *fun_name;
-    TackyVal **args;
+    LoweredValue **args;
     int arg_count;
     
-    struct TackyInstruction *next;
-} TackyInstruction;
-
-typedef struct {
-    char *name;
-    int global;
-    char **params;
-    int param_count;
-    TackyInstruction *instructions;
-} TackyFunction;
-
-typedef struct {
-    char *name;
-    int global;
-    Type *type;
-    StaticInitList init;
-} TackyStaticVariable;
-
-typedef enum {
-    TACKY_TOP_FUNCTION,
-    TACKY_TOP_STATIC_VARIABLE,
-    TACKY_TOP_STATIC_CONSTANT
-} TackyTopLevelType;
-
-typedef struct {
-    TackyTopLevelType type;
-    union {
-        TackyFunction *function;
-        TackyStaticVariable *static_variable;
-    };
-} TackyTopLevel;
-
-typedef struct {
-    TackyTopLevel **top_levels;
-    int top_level_count;
-} TackyProgram;
+} LoweringOperation;
 
 int label_counter=0;
 
@@ -1173,32 +983,19 @@ Const make_const(Type *t,long value){
     return convert_const(c,t);
 }
 
-TackyVal *tacky_val_constant(Const c){
-    TackyVal *v=malloc(sizeof(TackyVal));
-    v->type=TACKY_VAL_CONSTANT;
+LoweredValue *lowered_constant(Const c){
+    LoweredValue *v=malloc(sizeof(LoweredValue));
+    v->type=LOWER_VALUE_CONSTANT;
     v->constant=c;
     return v;
 }
 
-TackyVal *tacky_val_var(char *name){
-    TackyVal *v=malloc(sizeof(TackyVal));
-    v->type=TACKY_VAL_VAR;
+LoweredValue *lowered_variable(char *name){
+    LoweredValue *v=malloc(sizeof(LoweredValue));
+    v->type=LOWER_VALUE_VAR;
     v->var_name=strdup(name);
     return v;
 }
-//add instruction to the end of list
-void append_tacky_inst(TackyInstruction **head,TackyInstruction *new_list){
-    if (*head==NULL){
-        *head=new_list;
-    }else{
-        TackyInstruction *curr=*head;
-        while (curr->next!=NULL){
-            curr=curr->next;
-        }
-        curr->next=new_list;
-    }
-}
-
 //lexer save Token
 void add_token(TokenType type,const char *val){
     token_list =realloc(token_list,sizeof(Token)*(token_count+1));
@@ -3193,7 +2990,7 @@ void typecheck_expression(Exp *exp,Symbol **symbols) {
 
         /*
         a op= b computes in the common type of a and b (in a's type for shifts);
-        TACKY generation reads that type from the converted rvalue.
+        Lowering reads that type from the converted rvalue.
         */
         case EXP_COMPOUND_ASSIGN: {
             typecheck_and_convert(&exp->compound.lvalue,symbols);
@@ -4989,1381 +4786,53 @@ void resolve_program(Program *prog){
     }
 }
 
-//support build operator
-AsmOperand as_imm(long i){
-    return (AsmOperand){
-        AS_IMM,
-        .imm=i
-    };
-}
-
-AsmOperand as_reg(AsmReg r){
-    return (AsmOperand){
-        AS_REG,
-        .reg=r
-    };
-}
-
-AsmOperand as_pseudo(char *s){
-    return (AsmOperand){
-        AS_PSEUDO,
-        .pseudo=strdup(s)
-    };
-}
-
-AsmOperand as_pseudo_mem(char *name,int offset){
-    return (AsmOperand){AS_PSEUDO_MEM,.pseudo_mem={name,offset}};
-}
-
-AsmOperand as_indexed(AsmReg base,AsmReg index,int scale){
-    return (AsmOperand){AS_INDEXED,.indexed={base,index,scale}};
-}
-
-AsmOperand as_memory(AsmReg base,int offset){
-    return (AsmOperand){
-        AS_MEMORY,
-        .memory={base,offset}
-    };
-}
-
-AsmOperand as_data(char *name){
-    return (AsmOperand){
-        AS_DATA,
-        .data_name=name
-    };
-}
-
-//StaticConstants collected while converting one program to assembly
-static AsmStaticConstant **double_constants=NULL;
-static int double_constant_count=0;
-
-//one constant per distinct (bit pattern, alignment), so 0.0 and -0.0 stay apart
-static AsmOperand double_constant(double d,int alignment){
-    for (int i=0;i<double_constant_count;i++){
-        AsmStaticConstant *c=double_constants[i];
-        if (c->alignment==alignment && memcmp(&c->init.dvalue,&d,sizeof(double))==0){
-            return as_data(c->name);
-        }
-    }
-
-    AsmStaticConstant *c=calloc(1,sizeof(AsmStaticConstant));
-    c->name=malloc(32);
-    sprintf(c->name,"double.%d",double_constant_count);
-    c->alignment=alignment;
-    c->init.type=INIT_DOUBLE;
-    c->init.dvalue=d;
-
-    double_constants=realloc(double_constants,sizeof(AsmStaticConstant*)*(double_constant_count+1));
-    double_constants[double_constant_count++]=c;
-    return as_data(c->name);
-}
-
-AsmOperand convert_tacky_val(TackyVal *v){
-    if (v->type==TACKY_VAL_CONSTANT){
-        if (v->constant.type==CONST_DOUBLE){
-            return double_constant(v->constant.dvalue,8);
-        }
-        return as_imm(v->constant.value);
-    }
-
-    return as_pseudo(v->var_name);
-}
-
-AsmType type_to_asm_type(Type *t){
-    if (is_character_type(t)) return ASM_BYTE;
-    if (t->kind==TYPE_DOUBLE) return ASM_DOUBLE;
-    return type_size(t)==8 ? ASM_QUADWORD : ASM_LONGWORD;
-}
-
-//array variables of 16 bytes or more are 16-byte aligned (System V)
-int variable_alignment(Type *t){
-    if (t->kind==TYPE_ARRAY && type_size(t)>=16) return 16;
-    return type_alignment(t);
-}
-
-static Type *variable_type(Symbol *symbols,const char *name){
-    Symbol *entry=symbol_find(symbols,name);
-    if (!entry){
-        fprintf(stderr,"Codegen Error: missing symbol '%s'\n",name);
-        exit(1);
-    }
-    return entry->type;
-}
-
-static Type *tacky_val_type(TackyVal *v,Symbol *symbols){
-    if (v->type==TACKY_VAL_CONSTANT){
-        return const_exp_type(v->constant);
-    }
-    return variable_type(symbols,v->var_name);
-}
-
-static AsmType tacky_val_asm_type(TackyVal *v,Symbol *symbols){
-    return type_to_asm_type(tacky_val_type(v,symbols));
-}
-
-//helper function: let TACKY operator turn it to Asm condition code
-CondCode binary_to_cond(BinaryOpType op,int is_signed){
-    switch(op){
-        case BINARY_EQ: return COND_E;
-        case BINARY_NEQ: return COND_NE;
-        case BINARY_LT: return is_signed ? COND_L : COND_B;
-        case BINARY_LTE: return is_signed ? COND_LE : COND_BE;
-        case BINARY_GT:  return is_signed ? COND_G : COND_A;
-        case BINARY_GTE: return is_signed ? COND_GE : COND_AE;
-        default: exit(1);
-    }
-}
-
-AsmInst *make_asm(
-    AsmInstType type,
-    AsmType asm_type,
-    BinaryOpType op,
-    CondCode cond,
-    AsmOperand src,
-    AsmOperand dst,
-    char *label
-){
-    AsmInst *new_inst=calloc(1,sizeof(AsmInst));
-    new_inst->type=type;
-    new_inst->asm_type=asm_type;
-    new_inst->src_type=ASM_LONGWORD;
-    new_inst->binary_op=op;
-    new_inst->cond=cond;
-    new_inst->src=src;
-    new_inst->dst=dst;
-    new_inst->label=label ? strdup(label):NULL;
-    new_inst->next=NULL;
-    return new_inst;
-}
-
-AsmInst *append_asm(
-    AsmInst **head,
-    AsmInstType type,
-    AsmType asm_type,
-    BinaryOpType op,
-    CondCode cond,
-    AsmOperand src,
-    AsmOperand dst,
-    char *label
-){
-    AsmInst *new_inst=make_asm(type,asm_type,op,cond,src,dst,label);
-
-    if (*head==NULL){
-        *head=new_inst;
-    }else{
-        AsmInst *curr=*head;
-        while (curr->next!=NULL){
-            curr=curr->next;
-        }
-        curr->next=new_inst;
-    }
-    return new_inst;
-}
-
-static const AsmOperand NO_OPERAND={0};
-
-/*
-System V integer argument registers:
-1 -> DI
-2 -> SI
-3 -> DX
-4 -> CX
-5 -> R8
-6 -> R9
-*/
-static const AsmReg ARG_REGISTERS[6]={
-    REG_DI,
-    REG_SI,
-    REG_DX,
-    REG_CX,
-    REG_R8,
-    REG_R9
-};
-
-//double arguments go in XMM0-XMM7
-static const AsmReg DOUBLE_ARG_REGISTERS[8]={
-    REG_XMM0, REG_XMM1, REG_XMM2, REG_XMM3,
-    REG_XMM4, REG_XMM5, REG_XMM6, REG_XMM7
-};
-
-typedef struct {
-    AsmType type;
-    AsmOperand operand;
-    int irregular_size; //0, or the 2, 3, 5, 6 or 7 bytes a final eightbyte holds: no single mov fits
-} TypedOperand;
-
-typedef struct {
-    TypedOperand int_args[6];
-    int int_count;
-    AsmOperand double_args[8];
-    int double_count;
-    TypedOperand *stack_args; //one per eightbyte in source order: the first one sits at 16(%rbp)
-    int stack_count;
-} ClassifiedArgs;
-
-typedef enum { CLASS_INTEGER, CLASS_SSE } EightbyteClass;
-
-static AsmOperand operand_add_offset(AsmOperand op,int offset){
-    switch (op.type){
-        case AS_PSEUDO: return as_pseudo_mem(op.pseudo,offset);
-        case AS_PSEUDO_MEM: op.pseudo_mem.offset+=offset; return op;
-        case AS_MEMORY: op.memory.offset+=offset; return op;
-        case AS_DATA: op.data_offset+=offset; return op;
-        default:
-            fprintf(stderr,"Codegen Error: operand has no address\n");
-            exit(1);
-    }
-}
-
-//structure values always live in memory, addressed byte by byte
-static AsmOperand aggregate_operand(TackyVal *v){
-    return as_pseudo_mem(v->var_name,0);
-}
-
-//bytes to copy for a structure value, 0 for a scalar that moves with one mov
-static int structure_size(TackyVal *v,Symbol *symbols){
-    if (v->type!=TACKY_VAL_VAR) return 0;
-    Type *t=tacky_val_type(v,symbols);
-    return t->kind==TYPE_STRUCTURE ? type_size(t) : 0;
-}
-
-//8-, 4- and 1-byte moves; the fix-up pass routes memory-to-memory moves through R10
-static void copy_bytes(AsmInst **head,AsmOperand src,AsmOperand dst,int count){
-    int offset=0;
-    while (offset<count){
-        int remaining=count-offset;
-        AsmType t=remaining>=8 ? ASM_QUADWORD : remaining>=4 ? ASM_LONGWORD : ASM_BYTE;
-        append_asm(head,AS_MOV,t,0,0,operand_add_offset(src,offset),operand_add_offset(dst,offset),NULL);
-        offset+=t==ASM_QUADWORD ? 8 : t==ASM_LONGWORD ? 4 : 1;
-    }
-}
-
-//little-endian: start at the last byte and shift each one up toward its higher address
-static void copy_bytes_to_reg(AsmInst **head,AsmOperand src,AsmReg reg,int count){
-    for (int i=count-1;i>=0;i--){
-        append_asm(head,AS_MOV,ASM_BYTE,0,0,operand_add_offset(src,i),as_reg(reg),NULL);
-        if (i>0) append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_LSHIFT,0,as_imm(8),as_reg(reg),NULL);
-    }
-}
-
-static void copy_bytes_from_reg(AsmInst **head,AsmReg reg,AsmOperand dst,int count){
-    for (int i=0;i<count;i++){
-        append_asm(head,AS_MOV,ASM_BYTE,0,0,as_reg(reg),operand_add_offset(dst,i),NULL);
-        if (i<count-1) append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SHR,0,as_imm(8),as_reg(reg),NULL);
-    }
-}
-
-//moves one register-sized piece; irregular pieces go a byte at a time
-static void move_to_reg(AsmInst **head,TypedOperand piece,AsmReg reg){
-    if (piece.irregular_size) copy_bytes_to_reg(head,piece.operand,reg,piece.irregular_size);
-    else append_asm(head,AS_MOV,piece.type,0,0,piece.operand,as_reg(reg),NULL);
-}
-
-static void move_from_reg(AsmInst **head,AsmReg reg,TypedOperand piece){
-    if (piece.irregular_size) copy_bytes_from_reg(head,reg,piece.operand,piece.irregular_size);
-    else append_asm(head,AS_MOV,piece.type,0,0,as_reg(reg),piece.operand,NULL);
-}
-
-//the k-th eightbyte of a size-byte structure stored at base
-static TypedOperand eightbyte_operand(AsmOperand base,int k,int size){
-    int remaining=size-8*k;
-    TypedOperand piece={ASM_QUADWORD,operand_add_offset(base,8*k),0};
-    if (remaining==4) piece.type=ASM_LONGWORD;
-    else if (remaining==1) piece.type=ASM_BYTE;
-    else if (remaining<8) piece.irregular_size=remaining;
-    return piece;
-}
-
-/*
-An eightbyte is SSE when every scalar overlapping it is a double, INTEGER otherwise.
-Scalars are visited at their offsets through nested structures, unions and arrays,
-so a union member that puts an integer in an eightbyte makes that eightbyte INTEGER.
-*/
-static void mark_integer_eightbytes(Type *t,int offset,int *classes){
-    if (t->kind==TYPE_ARRAY){
-        int element_size=type_size(t->referenced);
-        for (unsigned long i=0;i<t->count;i++) mark_integer_eightbytes(t->referenced,offset+(int)i*element_size,classes);
-    }else if (t->kind==TYPE_STRUCTURE){
-        StructEntry *entry=complete_struct_entry(t);
-        for (int i=0;i<entry->member_count;i++) mark_integer_eightbytes(entry->members[i].type,offset+entry->members[i].offset,classes);
-    }else if (t->kind!=TYPE_DOUBLE){
-        classes[offset/8]=CLASS_INTEGER;
-    }
-}
-
-//more than 16 bytes go in memory; otherwise each eightbyte gets a class
-static StructEntry *classify_structure(Type *t){
-    StructEntry *entry=complete_struct_entry(t);
-    if (entry->classified) return entry;
-    entry->classified=1;
-    if (entry->size>16){
-        entry->in_memory=1;
-        return entry;
-    }
-    entry->class_count=(entry->size+7)/8;
-    for (int k=0;k<entry->class_count;k++) entry->classes[k]=CLASS_SSE;
-    mark_integer_eightbytes(t,0,entry->classes);
-    return entry;
-}
-
-static int returns_in_memory(Type *ret){
-    return ret->kind==TYPE_STRUCTURE && classify_structure(ret)->in_memory;
-}
-
-//hand each eightbyte of a register-class structure to the integer or the SSE list
-static void distribute_eightbytes(StructEntry *entry,AsmOperand base,TypedOperand *ints,int *int_count,AsmOperand *doubles,int *double_count){
-    for (int k=0;k<entry->class_count;k++){
-        TypedOperand piece=eightbyte_operand(base,k,entry->size);
-        if (entry->classes[k]==CLASS_SSE) doubles[(*double_count)++]=piece.operand;
-        else ints[(*int_count)++]=piece;
-    }
-}
-
-//split arguments (or parameters) into those passed in integer registers, XMM registers and on the stack
-static ClassifiedArgs classify_parameters(TackyVal **values,int count,int return_in_memory,Symbol *symbols){
-    ClassifiedArgs c={0};
-    int int_registers=return_in_memory ? 5 : 6;
-
-    int capacity=1;
-    for (int i=0;i<count;i++){
-        Type *t=tacky_val_type(values[i],symbols);
-        capacity+=t->kind==TYPE_STRUCTURE ? (type_size(t)+7)/8 : 1;
-    }
-    c.stack_args=calloc(capacity,sizeof(TypedOperand));
-
-    for (int i=0;i<count;i++){
-        Type *t=tacky_val_type(values[i],symbols);
-
-        if (t->kind==TYPE_STRUCTURE){
-            StructEntry *entry=classify_structure(t);
-            AsmOperand base=aggregate_operand(values[i]);
-            int eightbytes=(entry->size+7)/8;
-
-            //the structure goes in registers only when all of its eightbytes fit
-            int ints=0,doubles=0;
-            for (int k=0;!entry->in_memory && k<entry->class_count;k++){
-                if (entry->classes[k]==CLASS_SSE) doubles++; else ints++;
-            }
-            if (!entry->in_memory && c.int_count+ints<=int_registers && c.double_count+doubles<=8){
-                distribute_eightbytes(entry,base,c.int_args,&c.int_count,c.double_args,&c.double_count);
-            }else{
-                for (int k=0;k<eightbytes;k++) c.stack_args[c.stack_count++]=eightbyte_operand(base,k,entry->size);
-            }
-            continue;
-        }
-
-        TypedOperand arg={type_to_asm_type(t),convert_tacky_val(values[i]),0};
-        if (arg.type==ASM_DOUBLE && c.double_count<8){
-            c.double_args[c.double_count++]=arg.operand;
-        }else if (arg.type!=ASM_DOUBLE && c.int_count<int_registers){
-            c.int_args[c.int_count++]=arg;
-        }else{
-            c.stack_args[c.stack_count++]=arg;
-        }
-    }
-    return c;
-}
-
-typedef struct {
-    TypedOperand ints[2]; //from RAX, then RDX
-    int int_count;
-    AsmOperand doubles[2]; //from XMM0, then XMM1
-    int double_count;
-    int in_memory;
-} ClassifiedReturn;
-
-//scalars and structures returned in registers end up in the same shape
-static ClassifiedReturn classify_return_value(TackyVal *retval,Symbol *symbols){
-    ClassifiedReturn r={0};
-    Type *t=tacky_val_type(retval,symbols);
-    if (t->kind!=TYPE_STRUCTURE){
-        if (t->kind==TYPE_DOUBLE) r.doubles[r.double_count++]=convert_tacky_val(retval);
-        else r.ints[r.int_count++]=(TypedOperand){type_to_asm_type(t),convert_tacky_val(retval),0};
-        return r;
-    }
-
-    StructEntry *entry=classify_structure(t);
-    if (entry->in_memory){
-        r.in_memory=1;
-        return r;
-    }
-    distribute_eightbytes(entry,aggregate_operand(retval),r.ints,&r.int_count,r.doubles,&r.double_count);
-    return r;
-}
-
-static const AsmReg INT_RETURN_REGISTERS[2]={REG_AX,REG_DX};
-
-/*
-Convert:
-    FunCall(fun_name, args, dst)
-
-into:
-    optional Lea(dst, Reg(DI)) when the result returns in memory
-    optional Binary(Sub, Quadword, Imm(8), Reg(SP))
-    Mov(int args -> DI ... R9), Mov(double args -> XMM0 ... XMM7)
-    Push(stack eightbytes in reverse order)
-    Call(fun_name)
-    optional Binary(Add, Quadword, Imm(bytes), Reg(SP))
-    Mov(AX, DX, XMM0, XMM1 -> dst)
-*/
-static void convert_function_call(
-    TackyInstruction *call,
-    AsmInst **head,
-    Symbol *symbols
-){
-    ClassifiedReturn ret={0};
-    if (call->dst){
-        ret=classify_return_value(call->dst,symbols);
-        if (ret.in_memory) append_asm(head,AS_LEA,ASM_QUADWORD,0,0,aggregate_operand(call->dst),as_reg(REG_DI),NULL);
-    }
-    int first_int_register=ret.in_memory ? 1 : 0;
-
-    ClassifiedArgs args=classify_parameters(call->args,call->arg_count,ret.in_memory,symbols);
-
-    //Keep the stack 16-byte aligned before CALL.
-    int stack_padding=(args.stack_count % 2) ? 8 : 0;
-
-    if (stack_padding){
-        append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SUB,0,as_imm(stack_padding),as_reg(REG_SP),NULL);
-    }
-
-    for (int i=0;i<args.int_count;i++){
-        move_to_reg(head,args.int_args[i],ARG_REGISTERS[first_int_register+i]);
-    }
-
-    for (int i=0;i<args.double_count;i++){
-        append_asm(head,AS_MOV,ASM_DOUBLE,0,0,args.double_args[i],as_reg(DOUBLE_ARG_REGISTERS[i]),NULL);
-    }
-
-    //Stack arguments are pushed right-to-left.
-    for (int i=args.stack_count-1;i>=0;i--){
-        TypedOperand piece=args.stack_args[i];
-        AsmOperand arg=piece.operand;
-        AsmType arg_type=piece.type;
-
-        if (piece.irregular_size){
-            //every eightbyte gets a full 8-byte slot, but only its own bytes may be read
-            append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SUB,0,as_imm(8),as_reg(REG_SP),NULL);
-            copy_bytes(head,arg,as_memory(REG_SP,0),piece.irregular_size);
-        }else if (arg.type==AS_IMM || arg.type==AS_REG || (arg_type!=ASM_LONGWORD && arg_type!=ASM_BYTE)){
-            append_asm(head,AS_PUSH,ASM_QUADWORD,0,0,arg,NO_OPERAND,NULL);
-        }else{
-            /*
-            pushq would read beyond a byte or longword memory operand,
-            so copy its declared width into AX before pushing the register.
-            */
-            append_asm(head,AS_MOV,arg_type,0,0,arg,as_reg(REG_AX),NULL);
-            append_asm(head,AS_PUSH,ASM_QUADWORD,0,0,as_reg(REG_AX),NO_OPERAND,NULL);
-        }
-    }
-
-    append_asm(head,AS_CALL,0,0,0,NO_OPERAND,NO_OPERAND,call->fun_name);
-
-    int bytes_to_remove=args.stack_count*8 + stack_padding;
-    if (bytes_to_remove){
-        append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_ADD,0,as_imm(bytes_to_remove),as_reg(REG_SP),NULL);
-    }
-    free(args.stack_args);
-
-    for (int i=0;i<ret.int_count;i++) move_from_reg(head,INT_RETURN_REGISTERS[i],ret.ints[i]);
-    for (int i=0;i<ret.double_count;i++) append_asm(head,AS_MOV,ASM_DOUBLE,0,0,as_reg(DOUBLE_ARG_REGISTERS[i]),ret.doubles[i],NULL);
-}
-
-//comisd val against 0.0 in XMM0; a NaN val sets PF (and ZF, CF)
-static void emit_double_zero_compare(AsmInst **head,AsmOperand val){
-    append_asm(head,AS_BINARY,ASM_DOUBLE,BINARY_BITWISE_XOR,0,as_reg(REG_XMM0),as_reg(REG_XMM0),NULL);
-    append_asm(head,AS_CMP,ASM_DOUBLE,0,0,val,as_reg(REG_XMM0),NULL);
-}
-
-/*
-After a comisd, set dst (already zeroed) to 1 when cond holds and the
-comparison was ordered. A NaN operand makes == false and != true.
-*/
-static void emit_nan_aware_setcc(AsmInst **head,CondCode cond,AsmType dst_type,AsmOperand dst){
-    char *end=make_label("fp_cmp_end");
-    if (cond==COND_E){
-        append_asm(head,AS_JMP_CC,0,0,COND_P,NO_OPERAND,NO_OPERAND,end);
-        append_asm(head,AS_SET_CC,0,0,COND_E,NO_OPERAND,dst,NULL);
-    }else{
-        append_asm(head,AS_SET_CC,0,0,COND_NE,NO_OPERAND,dst,NULL);
-        append_asm(head,AS_JMP_CC,0,0,COND_NP,NO_OPERAND,NO_OPERAND,end);
-        append_asm(head,AS_MOV,dst_type,0,0,as_imm(1),dst,NULL);
-    }
-    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,end);
-}
-
-/*
-comisd sets CF on an unordered result, so A/AE are false for NaN while B/BE
-would be true: a < b is lowered as b > a by swapping the operands.
-*/
-static void convert_double_comparison(TackyInstruction *curr,AsmInst **head,Symbol *symbols){
-    BinaryOpType op=curr->binary_op;
-    AsmOperand a=convert_tacky_val(curr->src);
-    AsmOperand b=convert_tacky_val(curr->src2);
-    AsmOperand dst=convert_tacky_val(curr->dst);
-    AsmType dst_type=tacky_val_asm_type(curr->dst,symbols);
-
-    if (op==BINARY_LT || op==BINARY_LTE){
-        append_asm(head,AS_CMP,ASM_DOUBLE,0,0,a,b,NULL);
-    }else{
-        append_asm(head,AS_CMP,ASM_DOUBLE,0,0,b,a,NULL);
-    }
-    append_asm(head,AS_MOV,dst_type,0,0,as_imm(0),dst,NULL);
-
-    switch (op){
-        case BINARY_EQ: emit_nan_aware_setcc(head,COND_E,dst_type,dst); break;
-        case BINARY_NEQ: emit_nan_aware_setcc(head,COND_NE,dst_type,dst); break;
-        case BINARY_LT: case BINARY_GT:
-            append_asm(head,AS_SET_CC,0,0,COND_A,NO_OPERAND,dst,NULL);
-            break;
-        default:
-            append_asm(head,AS_SET_CC,0,0,COND_AE,NO_OPERAND,dst,NULL);
-            break;
-    }
-}
-
-static void convert_uint_to_double(TackyInstruction *curr,AsmInst **head,Symbol *symbols){
-    AsmOperand src=convert_tacky_val(curr->src);
-    AsmOperand dst=convert_tacky_val(curr->dst);
-
-    if (tacky_val_asm_type(curr->src,symbols)==ASM_LONGWORD){
-        append_asm(head,AS_MOVZX,ASM_QUADWORD,0,0,src,as_reg(REG_AX),NULL);
-        append_asm(head,AS_CVTSI2SD,ASM_QUADWORD,0,0,as_reg(REG_AX),dst,NULL);
-        return;
-    }
-
-    //above LONG_MAX: halve rounding to odd, convert, then double the result
-    char *out_of_range=make_label("ulong_to_double_big");
-    char *end=make_label("ulong_to_double_end");
-    append_asm(head,AS_CMP,ASM_QUADWORD,0,0,as_imm(0),src,NULL);
-    append_asm(head,AS_JMP_CC,0,0,COND_L,NO_OPERAND,NO_OPERAND,out_of_range);
-    append_asm(head,AS_CVTSI2SD,ASM_QUADWORD,0,0,src,dst,NULL);
-    append_asm(head,AS_JMP,0,0,0,NO_OPERAND,NO_OPERAND,end);
-    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,out_of_range);
-    append_asm(head,AS_MOV,ASM_QUADWORD,0,0,src,as_reg(REG_AX),NULL);
-    append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_reg(REG_AX),as_reg(REG_DX),NULL);
-    append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_SHR,0,as_imm(1),as_reg(REG_DX),NULL);
-    append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_BITWISE_AND,0,as_imm(1),as_reg(REG_AX),NULL);
-    append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_BITWISE_OR,0,as_reg(REG_AX),as_reg(REG_DX),NULL);
-    append_asm(head,AS_CVTSI2SD,ASM_QUADWORD,0,0,as_reg(REG_DX),dst,NULL);
-    append_asm(head,AS_BINARY,ASM_DOUBLE,BINARY_ADD,0,dst,dst,NULL);
-    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,end);
-}
-
-static void convert_double_to_uint(TackyInstruction *curr,AsmInst **head,Symbol *symbols){
-    AsmOperand src=convert_tacky_val(curr->src);
-    AsmOperand dst=convert_tacky_val(curr->dst);
-
-    if (tacky_val_asm_type(curr->dst,symbols)==ASM_LONGWORD){
-        append_asm(head,AS_CVTTSD2SI,ASM_QUADWORD,0,0,src,as_reg(REG_AX),NULL);
-        append_asm(head,AS_MOV,ASM_LONGWORD,0,0,as_reg(REG_AX),dst,NULL);
-        return;
-    }
-
-    //at or above 2^63: subtract 2^63 (exactly), convert, then add it back as an integer
-    AsmOperand upper_bound=double_constant(9223372036854775808.0,8);
-    char *out_of_range=make_label("double_to_ulong_big");
-    char *end=make_label("double_to_ulong_end");
-    append_asm(head,AS_CMP,ASM_DOUBLE,0,0,upper_bound,src,NULL);
-    append_asm(head,AS_JMP_CC,0,0,COND_AE,NO_OPERAND,NO_OPERAND,out_of_range);
-    append_asm(head,AS_CVTTSD2SI,ASM_QUADWORD,0,0,src,dst,NULL);
-    append_asm(head,AS_JMP,0,0,0,NO_OPERAND,NO_OPERAND,end);
-    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,out_of_range);
-    append_asm(head,AS_MOV,ASM_DOUBLE,0,0,src,as_reg(REG_XMM1),NULL);
-    append_asm(head,AS_BINARY,ASM_DOUBLE,BINARY_SUB,0,upper_bound,as_reg(REG_XMM1),NULL);
-    append_asm(head,AS_CVTTSD2SI,ASM_QUADWORD,0,0,as_reg(REG_XMM1),dst,NULL);
-    append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_imm(LONG_MIN),as_reg(REG_DX),NULL);
-    append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_ADD,0,as_reg(REG_DX),dst,NULL);
-    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,end);
-}
-
-//set while converting a function whose return value goes through the address saved at -8(%rbp)
-static int current_return_in_memory=0;
-
-static void convert_return(TackyVal *val,AsmInst **head,Symbol *symbols){
-    if (current_return_in_memory){
-        //the ABI hands the address back in RAX, also when the function falls off its end
-        append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_memory(REG_BP,-8),as_reg(REG_AX),NULL);
-        int size=val ? structure_size(val,symbols) : 0;
-        if (size) copy_bytes(head,aggregate_operand(val),as_memory(REG_AX,0),size);
-    }else if (val){
-        ClassifiedReturn ret=classify_return_value(val,symbols);
-        for (int i=0;i<ret.int_count;i++) move_to_reg(head,ret.ints[i],INT_RETURN_REGISTERS[i]);
-        for (int i=0;i<ret.double_count;i++) append_asm(head,AS_MOV,ASM_DOUBLE,0,0,ret.doubles[i],as_reg(DOUBLE_ARG_REGISTERS[i]),NULL);
-    }
-    append_asm(head,AS_RET,0,0,0,NO_OPERAND,NO_OPERAND,NULL);
-}
-
-static void convert_tacky_instruction(
-    TackyInstruction *curr,
-    AsmInst **head,
-    Symbol *symbols
-){
-    switch (curr->type){
-        case TACKY_INST_RETURN:
-            convert_return(curr->src,head,symbols);
-            break;
-
-        case TACKY_INST_SIGN_EXTEND:
-        case TACKY_INST_ZERO_EXTEND: {
-            AsmInst *extension=append_asm(head,curr->type==TACKY_INST_SIGN_EXTEND ? AS_MOVSX : AS_MOVZX,
-                tacky_val_asm_type(curr->dst,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-            extension->src_type=tacky_val_asm_type(curr->src,symbols);
-            break;
-        }
-
-        case TACKY_INST_TRUNCATE:
-            append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-            break;
-
-        case TACKY_INST_COPY: {
-            int size=structure_size(curr->src,symbols);
-            if (size) copy_bytes(head,aggregate_operand(curr->src),aggregate_operand(curr->dst),size);
-            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-            break;
-        }
-
-        case TACKY_INST_JUMP:
-            append_asm(head,AS_JMP,0,0,0,NO_OPERAND,NO_OPERAND,curr->label_name);
-            break;
-
-        case TACKY_INST_LABEL:
-            append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,curr->label_name);
-            break;
-
-        //NaN is truthy: JumpIfZero must not jump on an unordered compare
-        case TACKY_INST_JZ:
-        case TACKY_INST_JNZ: {
-            if (tacky_val_asm_type(curr->src,symbols)==ASM_DOUBLE){
-                emit_double_zero_compare(head,convert_tacky_val(curr->src));
-                if (curr->type==TACKY_INST_JZ){
-                    char *end=make_label("fp_cmp_end");
-                    append_asm(head,AS_JMP_CC,0,0,COND_P,NO_OPERAND,NO_OPERAND,end);
-                    append_asm(head,AS_JMP_CC,0,0,COND_E,NO_OPERAND,NO_OPERAND,curr->label_name);
-                    append_asm(head,AS_LABEL,0,0,0,NO_OPERAND,NO_OPERAND,end);
-                }else{
-                    append_asm(head,AS_JMP_CC,0,0,COND_NE,NO_OPERAND,NO_OPERAND,curr->label_name);
-                    append_asm(head,AS_JMP_CC,0,0,COND_P,NO_OPERAND,NO_OPERAND,curr->label_name);
-                }
-                break;
-            }
-
-            CondCode cond=(curr->type==TACKY_INST_JZ) ? COND_E : COND_NE;
-            append_asm(head,AS_CMP,tacky_val_asm_type(curr->src,symbols),0,0,as_imm(0),convert_tacky_val(curr->src),NULL);
-            append_asm(head,AS_JMP_CC,0,0,cond,NO_OPERAND,NO_OPERAND,curr->label_name);
-            break;
-        }
-
-        case TACKY_INST_UNARY:{
-            AsmType src_type=tacky_val_asm_type(curr->src,symbols);
-
-            if (src_type==ASM_DOUBLE && curr->unary_op==UNARY_NOT){
-                AsmType dst_type=tacky_val_asm_type(curr->dst,symbols);
-                AsmOperand dst=convert_tacky_val(curr->dst);
-                emit_double_zero_compare(head,convert_tacky_val(curr->src));
-                append_asm(head,AS_MOV,dst_type,0,0,as_imm(0),dst,NULL);
-                emit_nan_aware_setcc(head,COND_E,dst_type,dst);
-            }
-            //flip the sign bit
-            else if (src_type==ASM_DOUBLE){
-                append_asm(head,AS_MOV,ASM_DOUBLE,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                append_asm(head,AS_BINARY,ASM_DOUBLE,BINARY_BITWISE_XOR,0,double_constant(-0.0,16),convert_tacky_val(curr->dst),NULL);
-            }
-            else if (curr->unary_op==UNARY_NOT){
-                append_asm(head,AS_CMP,src_type,0,0,as_imm(0),convert_tacky_val(curr->src),NULL);
-                append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_imm(0),convert_tacky_val(curr->dst),NULL);
-                append_asm(head,AS_SET_CC,0,0,COND_E,NO_OPERAND,convert_tacky_val(curr->dst),NULL);
-            }else{
-                append_asm(head,AS_MOV,src_type,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                AsmInstType type=(curr->unary_op==UNARY_NEGATION)?AS_NEG:AS_NOT;
-                append_asm(head,type,src_type,0,0,NO_OPERAND,convert_tacky_val(curr->dst),NULL);
-            }
-            break;
-        }
-
-        case TACKY_INST_BINARY:{
-            AsmType src_type=tacky_val_asm_type(curr->src,symbols);
-            int is_signed=type_is_signed(tacky_val_type(curr->src,symbols));
-            BinaryOpType op=(curr->binary_op==BINARY_RSHIFT && !is_signed) ? BINARY_SHR : curr->binary_op;
-
-            if (src_type==ASM_DOUBLE && is_comparison_op(op)){
-                convert_double_comparison(curr,head,symbols);
-            }
-            else if (src_type==ASM_DOUBLE){
-                append_asm(head,AS_MOV,ASM_DOUBLE,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                append_asm(head,AS_BINARY,ASM_DOUBLE,op,0,convert_tacky_val(curr->src2),convert_tacky_val(curr->dst),NULL);
-            }
-            else if (op==BINARY_DIV || op==BINARY_REM){
-                append_asm(head,AS_MOV,src_type,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
-                if (is_signed){
-                    append_asm(head,AS_CDQ,src_type,0,0,NO_OPERAND,NO_OPERAND,NULL);
-                    append_asm(head,AS_IDIV,src_type,0,0,convert_tacky_val(curr->src2),NO_OPERAND,NULL);
-                }else{
-                    append_asm(head,AS_MOV,src_type,0,0,as_imm(0),as_reg(REG_DX),NULL);
-                    append_asm(head,AS_DIV,src_type,0,0,convert_tacky_val(curr->src2),NO_OPERAND,NULL);
-                }
-
-                AsmReg res_reg=(op==BINARY_DIV) ? REG_AX:REG_DX;
-                append_asm(head,AS_MOV,src_type,0,0,as_reg(res_reg),convert_tacky_val(curr->dst),NULL);
-            }
-            else if (is_shift_op(op)){
-                if (curr->src2->type==TACKY_VAL_CONSTANT){
-                    append_asm(head,AS_MOV,src_type,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                    append_asm(head,AS_BINARY,src_type,op,0,convert_tacky_val(curr->src2),convert_tacky_val(curr->dst),NULL);
-                }else{
-                    append_asm(head,AS_MOV,tacky_val_asm_type(curr->src2,symbols),0,0,convert_tacky_val(curr->src2),as_reg(REG_CX),NULL);
-                    append_asm(head,AS_MOV,src_type,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                    append_asm(head,AS_BINARY,src_type,op,0,as_reg(REG_CX),convert_tacky_val(curr->dst),NULL);
-                }
-            }
-            else if (is_comparison_op(op)){
-                append_asm(head,AS_CMP,src_type,0,0,convert_tacky_val(curr->src2),convert_tacky_val(curr->src),NULL);
-                append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_imm(0),convert_tacky_val(curr->dst),NULL);
-                append_asm(head,AS_SET_CC,0,0,binary_to_cond(op,is_signed),NO_OPERAND,convert_tacky_val(curr->dst),NULL);
-            }
-            else{
-                append_asm(head,AS_MOV,src_type,0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-                append_asm(head,AS_BINARY,src_type,op,0,convert_tacky_val(curr->src2),convert_tacky_val(curr->dst),NULL);
-            }
-            break;
-        }
-
-        case TACKY_INST_FUN_CALL:
-            convert_function_call(curr,head,symbols);
-            break;
-
-        case TACKY_INST_INT_TO_DOUBLE:
-            append_asm(head,AS_CVTSI2SD,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-            break;
-
-        case TACKY_INST_DOUBLE_TO_INT:
-            append_asm(head,AS_CVTTSD2SI,tacky_val_asm_type(curr->dst,symbols),0,0,convert_tacky_val(curr->src),convert_tacky_val(curr->dst),NULL);
-            break;
-
-        case TACKY_INST_UINT_TO_DOUBLE:
-            convert_uint_to_double(curr,head,symbols);
-            break;
-
-        case TACKY_INST_DOUBLE_TO_UINT:
-            convert_double_to_uint(curr,head,symbols);
-            break;
-
-        //AX holds the pointer: fix-up rewrites these moves with R10, R11 and XMM14
-        case TACKY_INST_LOAD: {
-            append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
-            int size=structure_size(curr->dst,symbols);
-            if (size) copy_bytes(head,as_memory(REG_AX,0),aggregate_operand(curr->dst),size);
-            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,as_memory(REG_AX,0),convert_tacky_val(curr->dst),NULL);
-            break;
-        }
-
-        case TACKY_INST_STORE: {
-            append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->dst),as_reg(REG_AX),NULL);
-            int size=structure_size(curr->src,symbols);
-            if (size) copy_bytes(head,aggregate_operand(curr->src),as_memory(REG_AX,0),size);
-            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),as_memory(REG_AX,0),NULL);
-            break;
-        }
-
-        case TACKY_INST_ADD_PTR: {
-            append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src),as_reg(REG_AX),NULL);
-            int scale=curr->scale;
-            if (curr->src2->type==TACKY_VAL_CONSTANT){
-                long index=curr->src2->constant.value;
-                if (index>=INT_MIN/scale && index<=INT_MAX/scale){
-                    append_asm(head,AS_LEA,ASM_QUADWORD,0,0,as_memory(REG_AX,(int)(index*scale)),convert_tacky_val(curr->dst),NULL);
-                    break;
-                }
-            }
-            append_asm(head,AS_MOV,ASM_QUADWORD,0,0,convert_tacky_val(curr->src2),as_reg(REG_DX),NULL);
-            if (scale!=1 && scale!=2 && scale!=4 && scale!=8){
-                append_asm(head,AS_BINARY,ASM_QUADWORD,BINARY_MULT,0,as_imm(scale),as_reg(REG_DX),NULL); scale=1;
-            }
-            append_asm(head,AS_LEA,ASM_QUADWORD,0,0,as_indexed(REG_AX,REG_DX,scale),convert_tacky_val(curr->dst),NULL);
-            break;
-        }
-        case TACKY_INST_COPY_TO_OFFSET: {
-            AsmOperand dst=as_pseudo_mem(curr->dst->var_name,curr->offset);
-            int size=structure_size(curr->src,symbols);
-            if (size) copy_bytes(head,aggregate_operand(curr->src),dst,size);
-            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->src,symbols),0,0,convert_tacky_val(curr->src),dst,NULL);
-            break;
-        }
-        case TACKY_INST_COPY_FROM_OFFSET: {
-            AsmOperand src=as_pseudo_mem(curr->src->var_name,curr->offset);
-            int size=structure_size(curr->dst,symbols);
-            if (size) copy_bytes(head,src,aggregate_operand(curr->dst),size);
-            else append_asm(head,AS_MOV,tacky_val_asm_type(curr->dst,symbols),0,0,src,convert_tacky_val(curr->dst),NULL);
-            break;
-        }
-        case TACKY_INST_GET_ADDRESS:
-            append_asm(head,AS_LEA,ASM_QUADWORD,0,0,as_pseudo_mem(curr->src->var_name,0),convert_tacky_val(curr->dst),NULL);
-            break;
-    }
-}
-
-/*
-Convert one TACKY function.
-
-At function entry, copy parameters out of their ABI-defined locations
-into pseudoregisters.  Pseudoregister replacement will later give them
-ordinary stack slots, just like local variables.
-*/
-static AsmFunc *convert_tacky_function(TackyFunction *tacky_fn,Symbol *symbols){
-    AsmFunc *asm_fn=calloc(1,sizeof(AsmFunc));
-    if (!asm_fn){
-        perror("calloc AsmFunc");
-        exit(1);
-    }
-
-    asm_fn->name=strdup(tacky_fn->name);
-    asm_fn->global=tacky_fn->global;
-    asm_fn->instructions=NULL;
-    asm_fn->stack_size=0;
-
-    AsmInst **head=&asm_fn->instructions;
-
-    TackyVal **params=calloc(tacky_fn->param_count>0 ? tacky_fn->param_count : 1,sizeof(TackyVal*));
-    for (int i=0;i<tacky_fn->param_count;i++){
-        params[i]=tacky_val_var(tacky_fn->params[i]);
-    }
-
-    current_return_in_memory=returns_in_memory(variable_type(symbols,tacky_fn->name)->ret);
-    if (current_return_in_memory){
-        append_asm(head,AS_MOV,ASM_QUADWORD,0,0,as_reg(REG_DI),as_memory(REG_BP,-8),NULL);
-    }
-    int first_int_register=current_return_in_memory ? 1 : 0;
-    ClassifiedArgs args=classify_parameters(params,tacky_fn->param_count,current_return_in_memory,symbols);
-
-    for (int i=0;i<args.int_count;i++){
-        move_from_reg(head,ARG_REGISTERS[first_int_register+i],args.int_args[i]);
-    }
-
-    for (int i=0;i<args.double_count;i++){
-        append_asm(head,AS_MOV,ASM_DOUBLE,0,0,as_reg(DOUBLE_ARG_REGISTERS[i]),args.double_args[i],NULL);
-    }
-
-    for (int i=0;i<args.stack_count;i++){
-        TypedOperand piece=args.stack_args[i];
-        AsmOperand slot=as_memory(REG_BP,16+8*i);
-        if (piece.irregular_size) copy_bytes(head,slot,piece.operand,piece.irregular_size);
-        else append_asm(head,AS_MOV,piece.type,0,0,slot,piece.operand,NULL);
-    }
-    free(args.stack_args);
-
-    for (TackyInstruction *curr=tacky_fn->instructions;
-         curr!=NULL;
-         curr=curr->next){
-        convert_tacky_instruction(curr,head,symbols);
-    }
-
-    return asm_fn;
-}
-
-static AsmSymbol *build_backend_symbols(Symbol *symbols){
-    AsmSymbol *backend=NULL;
-
-    for (Symbol *entry=symbols;entry;entry=entry->next){
-        AsmSymbol *asm_entry=calloc(1,sizeof(AsmSymbol));
-        if (!asm_entry){
-            perror("calloc AsmSymbol");
-            exit(1);
-        }
-
-        asm_entry->name=strdup(entry->name);
-        if (entry->type->kind==TYPE_FUNCTION){
-            asm_entry->kind=ASM_SYMBOL_FUN;
-            asm_entry->defined=entry->defined;
-            Type *ret=entry->type->ret;
-            asm_entry->return_on_stack=is_complete(ret) && returns_in_memory(ret);
-        }else{
-            asm_entry->kind=ASM_SYMBOL_OBJ;
-            int aggregate=entry->type->kind==TYPE_ARRAY || entry->type->kind==TYPE_STRUCTURE;
-            if (entry->attr_type==SYMBOL_ATTR_STATIC && entry->init.type==INITIAL_NONE){
-                asm_entry->asm_type=ASM_LONGWORD; asm_entry->alignment=1;
-            }else{
-                asm_entry->asm_type=aggregate ? ASM_LONGWORD : type_to_asm_type(entry->type);
-                asm_entry->byte_size=type_size(entry->type);
-                asm_entry->alignment=variable_alignment(entry->type);
-            }
-            asm_entry->is_aggregate=aggregate;
-            asm_entry->is_static=(entry->attr_type==SYMBOL_ATTR_STATIC || entry->attr_type==SYMBOL_ATTR_CONSTANT);
-            asm_entry->is_constant=entry->attr_type==SYMBOL_ATTR_CONSTANT;
-        }
-
-        asm_entry->next=backend;
-        backend=asm_entry;
-    }
-
-    return backend;
-}
-
-static AsmSymbol *asm_symbol_find(AsmSymbol *symbols,const char *name){
-    while (symbols){
-        if (strcmp(symbols->name,name)==0){
-            return symbols;
-        }
-        symbols=symbols->next;
-    }
-    return NULL;
-}
-
-/*
-TACKY Program(top_level*) -> Assembly Program(top_level*)
-*/
-static void append_asm_top_level(AsmProg *asmp,AsmTopLevel *asm_top){
-    AsmTopLevel **new_top_levels=realloc(
-        asmp->top_levels,
-        sizeof(AsmTopLevel*)*(size_t)(asmp->top_level_count+1)
-    );
-    if (!new_top_levels){
-        perror("realloc assembly top levels");
-        exit(1);
-    }
-
-    asmp->top_levels=new_top_levels;
-    asmp->top_levels[asmp->top_level_count++]=asm_top;
-}
-
-AsmProg *tacky_to_asm(TackyProgram *tacky,Symbol *symbols){
-    AsmProg *asmp=calloc(1,sizeof(AsmProg));
-    if (!asmp){
-        perror("calloc AsmProg");
-        exit(1);
-    }
-
-    double_constants=NULL;
-    double_constant_count=0;
-
-    for (int i=0;i<tacky->top_level_count;i++){
-        TackyTopLevel *top_level=tacky->top_levels[i];
-
-        if (!top_level){
-            continue;
-        }
-
-        AsmTopLevel *asm_top=calloc(1,sizeof(AsmTopLevel));
-        if (!asm_top){
-            perror("calloc AsmTopLevel");
-            exit(1);
-        }
-
-        switch (top_level->type){
-            case TACKY_TOP_FUNCTION:
-                if (!top_level->function){
-                    free(asm_top);
-                    continue;
-                }
-                asm_top->type=ASM_TOP_FUNCTION;
-                asm_top->function=convert_tacky_function(top_level->function,symbols);
-                break;
-            case TACKY_TOP_STATIC_CONSTANT: {
-                TackyStaticVariable *value=top_level->static_variable;
-                AsmStaticConstant *constant=calloc(1,sizeof(AsmStaticConstant));
-                constant->name=strdup(value->name); constant->alignment=variable_alignment(value->type);
-                constant->init=value->init.items[0];
-                asm_top->type=ASM_TOP_STATIC_CONSTANT; asm_top->static_constant=constant;
-                break;
-            }
-            case TACKY_TOP_STATIC_VARIABLE: {
-                TackyStaticVariable *tacky_var=top_level->static_variable;
-                if (!tacky_var){
-                    free(asm_top);
-                    continue;
-                }
-
-                AsmStaticVariable *asm_var=calloc(1,sizeof(AsmStaticVariable));
-                if (!asm_var){
-                    perror("calloc AsmStaticVariable");
-                    exit(1);
-                }
-                asm_var->name=strdup(tacky_var->name);
-                asm_var->global=tacky_var->global;
-                asm_var->alignment=variable_alignment(tacky_var->type);
-                asm_var->init=tacky_var->init;
-
-                asm_top->type=ASM_TOP_STATIC_VARIABLE;
-                asm_top->static_variable=asm_var;
-                break;
-            }
-        }
-
-        append_asm_top_level(asmp,asm_top);
-    }
-
-    asmp->symbols=build_backend_symbols(symbols);
-
-    for (int i=0;i<double_constant_count;i++){
-        AsmTopLevel *asm_top=calloc(1,sizeof(AsmTopLevel));
-        asm_top->type=ASM_TOP_STATIC_CONSTANT;
-        asm_top->static_constant=double_constants[i];
-        append_asm_top_level(asmp,asm_top);
-
-        AsmSymbol *entry=calloc(1,sizeof(AsmSymbol));
-        entry->name=strdup(double_constants[i]->name);
-        entry->kind=ASM_SYMBOL_OBJ;
-        entry->asm_type=ASM_DOUBLE;
-        entry->is_static=1;
-        entry->is_constant=1;
-        entry->next=asmp->symbols;
-        asmp->symbols=entry;
-    }
-
-    return asmp;
-}
-
-//stack allocation and instruction fix
-typedef struct {
-    char *name;
-    int offset;
-} MapEntry;
-
-static int is_memory_operand(AsmOperand op){
-    return op.type==AS_MEMORY || op.type==AS_DATA || op.type==AS_INDEXED;
-}
-
-static int is_large_imm(AsmOperand op){
-    return op.type==AS_IMM && (op.imm < INT_MIN || op.imm > INT_MAX);
-}
-
-static void replace_pseudos(AsmFunc *fn,AsmSymbol *symbols){
-    MapEntry map[1000];
-    int map_size=0;
-    AsmSymbol *function=asm_symbol_find(symbols,fn->name);
-    //-8(%rbp) holds the address the return value is copied to
-    int stack_bytes=function && function->return_on_stack ? 8 : 0;
-
-    /*
-    Replace every pseudoregister in this function with its own stack slot,
-    unless it names a variable with static storage duration, which becomes
-    a Data operand instead.
-    */
-    for (AsmInst *curr=fn->instructions;curr;curr=curr->next){
-        AsmOperand *ops[2]={
-            &curr->src,
-            &curr->dst
-        };
-
-        for (int i=0;i<2;i++){
-            if (ops[i]->type!=AS_PSEUDO && ops[i]->type!=AS_PSEUDO_MEM){
-                continue;
-            }
-
-            int object_offset=ops[i]->type==AS_PSEUDO_MEM ? ops[i]->pseudo_mem.offset : 0;
-            char *object_name=ops[i]->type==AS_PSEUDO_MEM ? ops[i]->pseudo_mem.name : ops[i]->pseudo;
-            int found_offset=0;
-            int already_exists=0;
-
-            for (int j=0;j<map_size;j++){
-                if (strcmp(map[j].name,object_name)==0){
-                    found_offset=map[j].offset;
-                    already_exists=1;
-                    break;
-                }
-            }
-
-            if (!already_exists){
-                AsmSymbol *sym=asm_symbol_find(symbols,object_name);
-                if (!sym || sym->kind!=ASM_SYMBOL_OBJ){
-                    fprintf(stderr,"Codegen Error: unknown pseudoregister '%s'\n",object_name);
-                    exit(1);
-                }
-
-                if (sym->is_static){
-                    ops[i]->type=AS_DATA;
-                    ops[i]->data_name=object_name;
-                    ops[i]->data_offset=object_offset;
-                    continue;
-                }
-
-                if (map_size >= (int)(sizeof(map)/sizeof(map[0]))){
-                    fprintf(stderr,"Codegen Error: too many pseudoregisters in function %s\n",fn->name);
-                    exit(1);
-                }
-
-                int alignment=sym->alignment;
-                if (stack_bytes>INT_MAX-sym->byte_size-alignment-16){ fprintf(stderr,"Codegen Error: stack frame too large\n"); exit(1); }
-                stack_bytes=((stack_bytes+sym->byte_size+alignment-1)/alignment)*alignment;
-
-                map[map_size].name=strdup(object_name);
-                map[map_size].offset=-stack_bytes;
-                found_offset=-stack_bytes;
-                map_size++;
-            }
-
-            *ops[i]=as_memory(REG_BP,found_offset+object_offset);
-        }
-    }
-
-    /*
-    Each function gets its own stack size, rounded up to a
-    multiple of 16 so calls made from this function remain aligned.
-    */
-    fn->stack_size=((stack_bytes+15)/16)*16;
-}
-
-static void push_inst(AsmInst ***tail,AsmInst *inst){
-    **tail=inst;
-    *tail=&inst->next;
-}
-
-/*
-Rewrite one instruction into a valid sequence and append it at *tail.
-R10 fixes source operands and R11 fixes destination operands;
-XMM14 and XMM15 play the same roles for doubles.
-*/
-static void fix_instruction(AsmInst *inst,AsmInst ***tail){
-
-    AsmType t=inst->asm_type;
-
-    switch (inst->type){
-        case AS_MOV:
-            if (t==ASM_DOUBLE){
-                if (is_memory_operand(inst->src) && is_memory_operand(inst->dst)){
-                    push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_XMM14),NULL));
-                    inst->src=as_reg(REG_XMM14);
-                }
-                break;
-            }
-
-            //movl would truncate an 8-byte immediate anyway; do it here to avoid assembler warnings
-            if (t==ASM_BYTE && inst->src.type==AS_IMM) inst->src.imm=(unsigned char)inst->src.imm;
-            if (t==ASM_LONGWORD && inst->src.type==AS_IMM){
-                inst->src.imm=(int)inst->src.imm;
-            }
-
-            if ((is_memory_operand(inst->src) && is_memory_operand(inst->dst)) ||
-                (is_large_imm(inst->src) && is_memory_operand(inst->dst))){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-            break;
-
-        case AS_MOVSX:
-        case AS_MOVZX:
-            if (inst->type==AS_MOVZX && inst->src_type==ASM_LONGWORD){
-                if (inst->dst.type==AS_REG){
-                    inst->type=AS_MOV; inst->asm_type=ASM_LONGWORD;
-                }else{
-                    push_inst(tail,make_asm(AS_MOV,ASM_LONGWORD,0,0,inst->src,as_reg(REG_R11),NULL));
-                    inst->type=AS_MOV; inst->src=as_reg(REG_R11);
-                }
-                break;
-            }
-            if (inst->src.type==AS_IMM){
-                AsmOperand source=inst->src;
-                if (inst->src_type==ASM_BYTE) source.imm=(unsigned char)source.imm;
-                push_inst(tail,make_asm(AS_MOV,inst->src_type,0,0,source,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-            if (is_memory_operand(inst->dst)){
-                AsmInst *extension=make_asm(inst->type,t,0,0,inst->src,as_reg(REG_R11),NULL);
-                extension->src_type=inst->src_type;
-                push_inst(tail,extension);
-                inst->type=AS_MOV; inst->src=as_reg(REG_R11);
-            }
-            break;
-
-        case AS_CVTTSD2SI:
-            if (inst->dst.type!=AS_REG){
-                AsmOperand dst=inst->dst;
-                push_inst(tail,make_asm(AS_CVTTSD2SI,t,0,0,inst->src,as_reg(REG_R11),NULL));
-                inst->type=AS_MOV;
-                inst->src=as_reg(REG_R11);
-                inst->dst=dst;
-            }
-            break;
-
-        case AS_CVTSI2SD:
-            if (inst->src.type==AS_IMM){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-
-            if (inst->dst.type!=AS_REG){
-                AsmOperand dst=inst->dst;
-                push_inst(tail,make_asm(AS_CVTSI2SD,t,0,0,inst->src,as_reg(REG_XMM15),NULL));
-                inst->type=AS_MOV;
-                inst->asm_type=ASM_DOUBLE;
-                inst->src=as_reg(REG_XMM15);
-                inst->dst=dst;
-            }
-            break;
-
-        //addsd, subsd, mulsd, divsd and xorpd write only to a register
-        case AS_BINARY:
-            if (t==ASM_DOUBLE){
-                if (inst->dst.type!=AS_REG){
-                    AsmOperand dst=inst->dst;
-                    push_inst(tail,make_asm(AS_MOV,t,0,0,dst,as_reg(REG_XMM15),NULL));
-                    push_inst(tail,make_asm(AS_BINARY,t,inst->binary_op,0,inst->src,as_reg(REG_XMM15),NULL));
-                    inst->type=AS_MOV;
-                    inst->src=as_reg(REG_XMM15);
-                    inst->dst=dst;
-                }
-                break;
-            }
-
-            //shift count immediates are 8 bits; mask like the CPU does for %cl
-            if (is_shift_op(inst->binary_op)){
-                if (inst->src.type==AS_IMM){
-                    inst->src.imm&=(t==ASM_QUADWORD) ? 63 : 31;
-                }
-                break;
-            }
-
-            if (is_large_imm(inst->src) ||
-                (inst->binary_op!=BINARY_MULT &&
-                 is_memory_operand(inst->src) &&
-                 is_memory_operand(inst->dst))){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-
-            //imul cannot write to memory
-            if (inst->binary_op==BINARY_MULT && is_memory_operand(inst->dst)){
-                AsmOperand dst=inst->dst;
-                push_inst(tail,make_asm(AS_MOV,t,0,0,dst,as_reg(REG_R11),NULL));
-                push_inst(tail,make_asm(AS_BINARY,t,BINARY_MULT,0,inst->src,as_reg(REG_R11),NULL));
-                inst->type=AS_MOV;
-                inst->src=as_reg(REG_R11);
-                inst->dst=dst;
-            }
-            break;
-
-        //comisd compares against a register
-        case AS_CMP:
-            if (t==ASM_DOUBLE){
-                if (inst->dst.type!=AS_REG){
-                    push_inst(tail,make_asm(AS_MOV,t,0,0,inst->dst,as_reg(REG_XMM15),NULL));
-                    inst->dst=as_reg(REG_XMM15);
-                }
-                break;
-            }
-
-            if (is_large_imm(inst->src) ||
-                (is_memory_operand(inst->src) && is_memory_operand(inst->dst))){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-
-            if (inst->dst.type==AS_IMM){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->dst,as_reg(REG_R11),NULL));
-                inst->dst=as_reg(REG_R11);
-            }
-            break;
-
-        case AS_IDIV:
-        case AS_DIV:
-            if (inst->src.type==AS_IMM){
-                push_inst(tail,make_asm(AS_MOV,t,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-            break;
-
-        case AS_LEA:
-            if (inst->dst.type!=AS_REG){
-                push_inst(tail,make_asm(AS_LEA,ASM_QUADWORD,0,0,inst->src,as_reg(REG_R11),NULL));
-                inst->type=AS_MOV;
-                inst->src=as_reg(REG_R11);
-            }
-            break;
-
-        case AS_PUSH:
-            if (is_large_imm(inst->src)){
-                push_inst(tail,make_asm(AS_MOV,ASM_QUADWORD,0,0,inst->src,as_reg(REG_R10),NULL));
-                inst->src=as_reg(REG_R10);
-            }
-            break;
-
-        default:
-            break;
-    }
-
-    push_inst(tail,inst);
-}
-
-static void fix_and_allocate_function(AsmFunc *fn,AsmSymbol *symbols){
-    replace_pseudos(fn,symbols);
-
-    AsmInst *instructions=fn->instructions;
-    fn->instructions=NULL;
-    AsmInst **tail=&fn->instructions;
-
-    if (fn->stack_size>0){
-        push_inst(&tail,make_asm(AS_BINARY,ASM_QUADWORD,BINARY_SUB,0,as_imm(fn->stack_size),as_reg(REG_SP),NULL));
-    }
-
-    /*
-    Apply instruction fix-up independently to every function.
-    */
-    while (instructions){
-        AsmInst *next=instructions->next;
-        instructions->next=NULL;
-        fix_instruction(instructions,&tail);
-        instructions=next;
-    }
-}
-
-void fix_and_allocate(AsmProg *asmp){
-    if (!asmp){
-        return;
-    }
-
-    for (int i=0;i<asmp->top_level_count;i++){
-        AsmTopLevel *top_level=asmp->top_levels[i];
-        if (top_level->type==ASM_TOP_FUNCTION){
-            fix_and_allocate_function(top_level->function,asmp->symbols);
-        }
-    }
-}
-
-//Tacky generation
-void gen_tacky_block_items(BlockItem **items,int count,TackyInstruction **inst_list);
-void gen_tacky_decl(VariableDeclaration *decl,TackyInstruction **inst_list);
-void gen_tacky_statement(Statement *stmt,TackyInstruction **inst_list);
-static TackyFunction *generate_tacky_function(Function *fn,Symbol *symbols);
+typedef struct QbeFunction QbeFunction;
+static void lower_block_items(BlockItem **items,int count,QbeFunction *function);
+
+#include "qbe_types.inc"
+#include "qbe_emit.inc"
+
+//Lower C expressions and statements into QBE IR.
+void lower_declaration(VariableDeclaration *decl,QbeFunction *function);
+void lower_statement(Statement *stmt,QbeFunction *function);
 static char *make_loop_target(const char *kind,const char *loop_id);
-static void emit_tacky_label(TackyInstruction **inst_list,const char *label);
-static void emit_tacky_jump(TackyInstruction **inst_list,const char *label);
-static void emit_tacky_jz(TackyInstruction **inst_list,TackyVal *cond,const char *label);
-static void emit_tacky_jnz(TackyInstruction **inst_list,TackyVal *cond,const char *label);
-static void gen_tacky_for_init(ForInit *init,TackyInstruction **inst_list);
+static void lower_label(QbeFunction *function,const char *label);
+static void lower_jump(QbeFunction *function,const char *label);
+static void lower_jz(QbeFunction *function,LoweredValue *cond,const char *label);
+static void lower_jnz(QbeFunction *function,LoweredValue *cond,const char *label);
+static void lower_for_init(ForInit *init,QbeFunction *function);
 static void emit_switch_dispatch(
-    TackyInstruction **inst_list,
-    TackyVal *control,
+    QbeFunction *function,
+    LoweredValue *control,
     Type *control_type,
     SwitchCaseInfo *cases,
     const char *default_label,
     const char *break_label
 );
 
-//frontend symbol table; TACKY generation records every temporary's type here
-static Symbol **tacky_symbols=NULL;
-
-TackyVal *make_tacky_variable(Type *type){
+static LoweredValue *make_lowering_temp(QbeFunction *function,Type *type){
     char *name=make_temporary();
-    symbol_add_local(tacky_symbols,name,type);
-    return tacky_val_var(name);
+    symbol_add_local(function->symbols,name,type);
+    return lowered_variable(name);
 }
 
-static void emit_tacky_src_dst(
-    TackyInstruction **inst_list,
-    TackyInstType type,
-    TackyVal *src,
-    TackyVal *dst
+static void emit_src_dst(
+    QbeFunction *function,
+    LoweringOp type,
+    LoweredValue *src,
+    LoweredValue *dst
 ){
-    TackyInstruction *inst=calloc(1,sizeof(TackyInstruction));
+    LoweringOperation *inst=calloc(1,sizeof(LoweringOperation));
     inst->type=type;
     inst->src=src;
     inst->dst=dst;
-    append_tacky_inst(inst_list,inst);
+    qbe_emit_operation(function,inst);
 }
 
 //convert val from one type to another; no instruction when the types match
-static TackyVal *emit_tacky_cast(
-    TackyInstruction **inst_list,
-    TackyVal *val,
+static LoweredValue *lower_cast(
+    QbeFunction *function,
+    LoweredValue *val,
     Type *from,
     Type *to
 ){
@@ -6371,28 +4840,28 @@ static TackyVal *emit_tacky_cast(
         return val;
     }
     if (to->kind==TYPE_DOUBLE && is_character_type(from)){
-        val=emit_tacky_cast(inst_list,val,from,type_int());
-        return emit_tacky_cast(inst_list,val,type_int(),to);
+        val=lower_cast(function,val,from,type_int());
+        return lower_cast(function,val,type_int(),to);
     }
     if (from->kind==TYPE_DOUBLE && is_character_type(to)){
-        val=emit_tacky_cast(inst_list,val,from,type_int());
-        return emit_tacky_cast(inst_list,val,type_int(),to);
+        val=lower_cast(function,val,from,type_int());
+        return lower_cast(function,val,type_int(),to);
     }
 
-    TackyVal *dst=make_tacky_variable(to);
-    TackyInstType type;
+    LoweredValue *dst=make_lowering_temp(function,to);
+    LoweringOp type;
     if (to->kind==TYPE_DOUBLE){
-        type=type_is_signed(from) ? TACKY_INST_INT_TO_DOUBLE : TACKY_INST_UINT_TO_DOUBLE;
+        type=type_is_signed(from) ? LOWER_INT_TO_DOUBLE : LOWER_UINT_TO_DOUBLE;
     }else if (from->kind==TYPE_DOUBLE){
-        type=type_is_signed(to) ? TACKY_INST_DOUBLE_TO_INT : TACKY_INST_DOUBLE_TO_UINT;
+        type=type_is_signed(to) ? LOWER_DOUBLE_TO_INT : LOWER_DOUBLE_TO_UINT;
     }else if (type_size(from)==type_size(to)){
-        type=TACKY_INST_COPY;
+        type=LOWER_COPY;
     }else if (type_size(from)>type_size(to)){
-        type=TACKY_INST_TRUNCATE;
+        type=LOWER_TRUNCATE;
     }else{
-        type=type_is_signed(from) ? TACKY_INST_SIGN_EXTEND : TACKY_INST_ZERO_EXTEND;
+        type=type_is_signed(from) ? LOWER_SIGN_EXTEND : LOWER_ZERO_EXTEND;
     }
-    emit_tacky_src_dst(inst_list,type,val,dst);
+    emit_src_dst(function,type,val,dst);
     return dst;
 }
 
@@ -6400,85 +4869,85 @@ typedef enum {
     LVALUE_PLAIN, //val is the object itself
     LVALUE_DEREF, //val points to the object
     LVALUE_SUBOBJECT //the object sits offset bytes into the aggregate variable base
-} TackyLvalueKind;
+} LoweredLvalueKind;
 
 typedef struct {
-    TackyLvalueKind kind;
-    TackyVal *val; //PLAIN, DEREF
+    LoweredLvalueKind kind;
+    LoweredValue *val; //PLAIN, DEREF
     char *base; //SUBOBJECT
     int offset; //SUBOBJECT
-} TackyLvalue;
+} LoweredLvalue;
 
-static TackyLvalue plain_lvalue(TackyVal *val){ return (TackyLvalue){LVALUE_PLAIN,val,NULL,0}; }
-static TackyLvalue deref_lvalue(TackyVal *ptr){ return (TackyLvalue){LVALUE_DEREF,ptr,NULL,0}; }
+static LoweredLvalue plain_lvalue(LoweredValue *val){ return (LoweredLvalue){LVALUE_PLAIN,val,NULL,0}; }
+static LoweredLvalue deref_lvalue(LoweredValue *ptr){ return (LoweredLvalue){LVALUE_DEREF,ptr,NULL,0}; }
 
-TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list);
+LoweredValue *lower_expression(Exp *e,QbeFunction *function);
 
-static TackyVal *emit_tacky_binary(
-    TackyInstruction **list,BinaryOpType op,TackyVal *left,TackyVal *right,
+static LoweredValue *lower_binary(
+    QbeFunction *function,BinaryOpType op,LoweredValue *left,LoweredValue *right,
     Type *lt,Type *rt,Type *result
 ){
     if ((op==BINARY_ADD || op==BINARY_SUB) && (is_pointer(lt) || is_pointer(rt))){
         if (is_pointer(lt) && is_pointer(rt)){
-            TackyVal *bytes=make_tacky_variable(type_long());
-            TackyInstruction *sub=calloc(1,sizeof(TackyInstruction));
-            sub->type=TACKY_INST_BINARY;
+            LoweredValue *bytes=make_lowering_temp(function,type_long());
+            LoweringOperation *sub=calloc(1,sizeof(LoweringOperation));
+            sub->type=LOWER_BINARY;
             sub->binary_op=BINARY_SUB;
             sub->src=left;
             sub->src2=right;
             sub->dst=bytes;
-            append_tacky_inst(list,sub);
-            TackyVal *scale=tacky_val_constant(make_const(type_long(),type_size(lt->referenced)));
-            return emit_tacky_binary(list,BINARY_DIV,bytes,scale,type_long(),type_long(),type_long());
+            qbe_emit_operation(function,sub);
+            LoweredValue *scale=lowered_constant(make_const(type_long(),type_size(lt->referenced)));
+            return lower_binary(function,BINARY_DIV,bytes,scale,type_long(),type_long(),type_long());
         }
         if (!is_pointer(lt)){
-            TackyVal *swap=left;
+            LoweredValue *swap=left;
             left=right;
             right=swap;
             lt=rt;
         }
         if (op==BINARY_SUB){
-            TackyVal *negative=make_tacky_variable(type_long());
-            TackyInstruction *neg=calloc(1,sizeof(TackyInstruction));
-            neg->type=TACKY_INST_UNARY;
+            LoweredValue *negative=make_lowering_temp(function,type_long());
+            LoweringOperation *neg=calloc(1,sizeof(LoweringOperation));
+            neg->type=LOWER_UNARY;
             neg->unary_op=UNARY_NEGATION;
             neg->src=right;
             neg->dst=negative;
-            append_tacky_inst(list,neg);
+            qbe_emit_operation(function,neg);
             right=negative;
         }
-        TackyVal *dst=make_tacky_variable(result);
-        TackyInstruction *add=calloc(1,sizeof(TackyInstruction));
-        add->type=TACKY_INST_ADD_PTR;
+        LoweredValue *dst=make_lowering_temp(function,result);
+        LoweringOperation *add=calloc(1,sizeof(LoweringOperation));
+        add->type=LOWER_ADD_PTR;
         add->src=left;
         add->src2=right;
         add->scale=type_size(lt->referenced);
         add->dst=dst;
-        append_tacky_inst(list,add);
+        qbe_emit_operation(function,add);
         return dst;
     }
-    TackyVal *dst=make_tacky_variable(result);
-    TackyInstruction *bin=calloc(1,sizeof(TackyInstruction));
-    bin->type=TACKY_INST_BINARY;
+    LoweredValue *dst=make_lowering_temp(function,result);
+    LoweringOperation *bin=calloc(1,sizeof(LoweringOperation));
+    bin->type=LOWER_BINARY;
     bin->binary_op=op;
     bin->src=left;
     bin->src2=right;
     bin->dst=dst;
-    append_tacky_inst(list,bin);
+    qbe_emit_operation(function,bin);
     return dst;
 }
 
 //ptr + offset bytes, as a new char-scaled pointer temporary
-static TackyVal *emit_byte_offset(TackyInstruction **inst_list,TackyVal *ptr,int offset,Type *pointer_type){
+static LoweredValue *emit_byte_offset(QbeFunction *function,LoweredValue *ptr,int offset,Type *pointer_type){
     if (offset==0) return ptr;
-    TackyVal *dst=make_tacky_variable(pointer_type);
-    TackyInstruction *add=calloc(1,sizeof(TackyInstruction));
-    add->type=TACKY_INST_ADD_PTR;
+    LoweredValue *dst=make_lowering_temp(function,pointer_type);
+    LoweringOperation *add=calloc(1,sizeof(LoweringOperation));
+    add->type=LOWER_ADD_PTR;
     add->src=ptr;
-    add->src2=tacky_val_constant(make_const(type_long(),offset));
+    add->src2=lowered_constant(make_const(type_long(),offset));
     add->scale=1;
     add->dst=dst;
-    append_tacky_inst(inst_list,add);
+    qbe_emit_operation(function,add);
     return dst;
 }
 
@@ -6486,80 +4955,80 @@ static int member_offset(Type *structure,const char *name){
     return member_find(complete_struct_entry(structure),name)->offset;
 }
 
-TackyLvalue gen_tacky_lvalue(Exp *e,TackyInstruction **inst_list){
+LoweredLvalue lower_lvalue(Exp *e,QbeFunction *function){
     switch (e->type){
         case EXP_STRING:
-            return plain_lvalue(tacky_val_var(e->string.name));
+            return plain_lvalue(lowered_variable(e->string.name));
         case EXP_VAR:
-            return plain_lvalue(tacky_val_var(e->var_name));
+            return plain_lvalue(lowered_variable(e->var_name));
         case EXP_SUBSCRIPT: {
             Exp *ptr=e->subscript.left,*idx=e->subscript.right;
             if (!is_pointer(ptr->exp_type)){ Exp *swap=ptr; ptr=idx; idx=swap; }
-            TackyVal *p=gen_tacky_exp(ptr,inst_list),*i=gen_tacky_exp(idx,inst_list);
-            return deref_lvalue(emit_tacky_binary(inst_list,BINARY_ADD,p,i,ptr->exp_type,idx->exp_type,ptr->exp_type));
+            LoweredValue *p=lower_expression(ptr,function),*i=lower_expression(idx,function);
+            return deref_lvalue(lower_binary(function,BINARY_ADD,p,i,ptr->exp_type,idx->exp_type,ptr->exp_type));
         }
         case EXP_DEREFERENCE:
-            return deref_lvalue(gen_tacky_exp(e->deref.exp,inst_list));
+            return deref_lvalue(lower_expression(e->deref.exp,function));
         case EXP_DOT: {
             int offset=member_offset(e->member.exp->exp_type,e->member.name);
-            TackyLvalue inner=gen_tacky_lvalue(e->member.exp,inst_list);
+            LoweredLvalue inner=lower_lvalue(e->member.exp,function);
             switch (inner.kind){
                 case LVALUE_PLAIN:
-                    return (TackyLvalue){LVALUE_SUBOBJECT,NULL,inner.val->var_name,offset};
+                    return (LoweredLvalue){LVALUE_SUBOBJECT,NULL,inner.val->var_name,offset};
                 case LVALUE_SUBOBJECT:
                     inner.offset+=offset;
                     return inner;
                 case LVALUE_DEREF:
-                    return deref_lvalue(emit_byte_offset(inst_list,inner.val,offset,make_pointer_type(e->exp_type)));
+                    return deref_lvalue(emit_byte_offset(function,inner.val,offset,make_pointer_type(e->exp_type)));
             }
             break;
         }
         case EXP_ARROW: {
             int offset=member_offset(e->member.exp->exp_type->referenced,e->member.name);
-            TackyVal *ptr=gen_tacky_exp(e->member.exp,inst_list);
-            return deref_lvalue(emit_byte_offset(inst_list,ptr,offset,make_pointer_type(e->exp_type)));
+            LoweredValue *ptr=lower_expression(e->member.exp,function);
+            return deref_lvalue(emit_byte_offset(function,ptr,offset,make_pointer_type(e->exp_type)));
         }
         default:
             break;
     }
     //not an lvalue, e.g. a structure returned by a call: its value is the object
-    return plain_lvalue(gen_tacky_exp(e,inst_list));
+    return plain_lvalue(lower_expression(e,function));
 }
 
-static void emit_copy_offset(TackyInstruction **inst_list,TackyInstType type,TackyVal *src,TackyVal *dst,int offset){
-    TackyInstruction *copy=calloc(1,sizeof(TackyInstruction));
+static void emit_copy_offset(QbeFunction *function,LoweringOp type,LoweredValue *src,LoweredValue *dst,int offset){
+    LoweringOperation *copy=calloc(1,sizeof(LoweringOperation));
     copy->type=type;
     copy->src=src;
     copy->dst=dst;
     copy->offset=offset;
-    append_tacky_inst(inst_list,copy);
+    qbe_emit_operation(function,copy);
 }
 
-TackyVal *emit_lvalue_load(TackyLvalue lv,Type *t,TackyInstruction **inst_list){
+LoweredValue *emit_lvalue_load(LoweredLvalue lv,Type *t,QbeFunction *function){
     if (lv.kind==LVALUE_PLAIN){
         return lv.val;
     }
 
-    TackyVal *dst=make_tacky_variable(t);
+    LoweredValue *dst=make_lowering_temp(function,t);
     if (lv.kind==LVALUE_DEREF){
-        emit_tacky_src_dst(inst_list,TACKY_INST_LOAD,lv.val,dst);
+        emit_src_dst(function,LOWER_LOAD,lv.val,dst);
     }else{
-        emit_copy_offset(inst_list,TACKY_INST_COPY_FROM_OFFSET,tacky_val_var(lv.base),dst,lv.offset);
+        emit_copy_offset(function,LOWER_COPY_FROM_OFFSET,lowered_variable(lv.base),dst,lv.offset);
     }
     return dst;
 }
 
 //returns the value of the assignment expression
-TackyVal *emit_lvalue_store(TackyLvalue lv,TackyVal *v,TackyInstruction **inst_list){
+LoweredValue *emit_lvalue_store(LoweredLvalue lv,LoweredValue *v,QbeFunction *function){
     switch (lv.kind){
-        case LVALUE_PLAIN: emit_tacky_src_dst(inst_list,TACKY_INST_COPY,v,lv.val); break;
-        case LVALUE_DEREF: emit_tacky_src_dst(inst_list,TACKY_INST_STORE,v,lv.val); break;
-        case LVALUE_SUBOBJECT: emit_copy_offset(inst_list,TACKY_INST_COPY_TO_OFFSET,v,tacky_val_var(lv.base),lv.offset); break;
+        case LVALUE_PLAIN: emit_src_dst(function,LOWER_COPY,v,lv.val); break;
+        case LVALUE_DEREF: emit_src_dst(function,LOWER_STORE,v,lv.val); break;
+        case LVALUE_SUBOBJECT: emit_copy_offset(function,LOWER_COPY_TO_OFFSET,v,lowered_variable(lv.base),lv.offset); break;
     }
     return v;
 }
 
-// Generate TACKY IR for <expression>
+// Lower an expression while preserving its C evaluation order.
 //
 // Handles:
 //   constants
@@ -6572,190 +5041,188 @@ TackyVal *emit_lvalue_store(TackyLvalue lv,TackyVal *v,TackyInstruction **inst_l
 //   conditional (?:)
 //   dereference and address-of
 //   short-circuit logical operators (&&, ||)
-TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
-    if (e->type==EXP_STRING) return tacky_val_var(e->string.name);
+LoweredValue *lower_expression(Exp *e,QbeFunction *function){
+    if (e->type==EXP_STRING) return lowered_variable(e->string.name);
     if (e->type==EXP_CONSTANT){
-        return tacky_val_constant(e->constant);
+        return lowered_constant(e->constant);
     }
     else if (e->type==EXP_SIZEOF || e->type==EXP_SIZEOF_TYPE){
-        return tacky_val_constant(sizeof_value(e));
+        return lowered_constant(sizeof_value(e));
     }
     else if (e->type==EXP_CAST){
-        TackyVal *inner=gen_tacky_exp(e->cast.exp,inst_list);
+        LoweredValue *inner=lower_expression(e->cast.exp,function);
         if (e->exp_type->kind==TYPE_VOID) return NULL;
-        return emit_tacky_cast(inst_list,inner,e->cast.exp->exp_type,e->cast.target_type);
+        return lower_cast(function,inner,e->cast.exp->exp_type,e->cast.target_type);
     }
     else if (e->type==EXP_FUNCTION_CALL) {
         int arg_count= e->function_call.arg_count;
-        TackyVal **args=NULL;
+        LoweredValue **args=NULL;
 
         if (arg_count > 0) {
             args = calloc(
                 (size_t)arg_count,
-                sizeof(TackyVal*)
+                sizeof(LoweredValue*)
             );
         }
 
         //orderly calculate arguments
         for(int i=0; i< arg_count;i++){
-            args[i]=gen_tacky_exp(
+            args[i]=lower_expression(
                 e->function_call.args[i],
-                inst_list
+                function
             );
         }
 
-        TackyVal *dst = e->exp_type->kind==TYPE_VOID ? NULL : make_tacky_variable(e->exp_type);
+        LoweredValue *dst = e->exp_type->kind==TYPE_VOID ? NULL : make_lowering_temp(function,e->exp_type);
 
-        TackyInstruction *call = calloc(1,sizeof(TackyInstruction));
+        LoweringOperation *call = calloc(1,sizeof(LoweringOperation));
 
-        call->type = TACKY_INST_FUN_CALL;
+        call->type = LOWER_FUN_CALL;
         call->fun_name = strdup(e->function_call.name);
         call->args = args;
         call->arg_count = arg_count;
         call->dst = dst;
 
-        append_tacky_inst(inst_list,call);
+        qbe_emit_operation(function,call);
 
         return dst;
     }
     else if (e->type==EXP_CONDITIONAL){
-        char *false_label=make_label("cond_false");  
+        char *false_label=make_label("cond_false");
         char *end_label=make_label("cond_end");
         //a void conditional keeps its jumps but has no value to copy
-        TackyVal *dst=e->exp_type->kind==TYPE_VOID ? NULL : make_tacky_variable(e->exp_type);
+        LoweredValue *dst=e->exp_type->kind==TYPE_VOID ? NULL : make_lowering_temp(function,e->exp_type);
 
         //1. calculate condition
-        TackyVal *cond=gen_tacky_exp(e->conditional.condition,inst_list);
+        LoweredValue *cond=lower_expression(e->conditional.condition,function);
 
         //2. JumpIfZero(cond,false_label)
-        TackyInstruction *jz=calloc(1,sizeof(TackyInstruction));
-        jz->type=TACKY_INST_JZ;
+        LoweringOperation *jz=calloc(1,sizeof(LoweringOperation));
+        jz->type=LOWER_JZ;
         jz->src=cond;
         jz->label_name=strdup(false_label);
-        append_tacky_inst(inst_list,jz);
+        qbe_emit_operation(function,jz);
 
         //3. calculate true_expr，and copy to dst
-        TackyVal *v1=gen_tacky_exp(e->conditional.true_expr,inst_list);
-        if (dst) emit_tacky_src_dst(inst_list,TACKY_INST_COPY,v1,dst);
+        LoweredValue *v1=lower_expression(e->conditional.true_expr,function);
+        if (dst) emit_src_dst(function,LOWER_COPY,v1,dst);
 
         //4. jump(end_label) skip false_expr
-        TackyInstruction *jmp=calloc(1,sizeof(TackyInstruction));
-        jmp->type=TACKY_INST_JUMP;
+        LoweringOperation *jmp=calloc(1,sizeof(LoweringOperation));
+        jmp->type=LOWER_JUMP;
         jmp->label_name=strdup(end_label);
-        append_tacky_inst(inst_list,jmp);
+        qbe_emit_operation(function,jmp);
 
         //5. label(false_label)
-        TackyInstruction *l_false=calloc(1,sizeof(TackyInstruction));
-        l_false->type=TACKY_INST_LABEL;
+        LoweringOperation *l_false=calloc(1,sizeof(LoweringOperation));
+        l_false->type=LOWER_LABEL;
         l_false->label_name=strdup(false_label);
-        append_tacky_inst(inst_list,l_false);
+        qbe_emit_operation(function,l_false);
 
 
         //6. calculate false_expr，and copy to dst
-        TackyVal *v2=gen_tacky_exp(e->conditional.false_expr,inst_list);
-        if (dst) emit_tacky_src_dst(inst_list,TACKY_INST_COPY,v2,dst);
+        LoweredValue *v2=lower_expression(e->conditional.false_expr,function);
+        if (dst) emit_src_dst(function,LOWER_COPY,v2,dst);
 
         //7. label(end_label)
-        TackyInstruction *l_end=calloc(1,sizeof(TackyInstruction));
-        l_end->type=TACKY_INST_LABEL;
+        LoweringOperation *l_end=calloc(1,sizeof(LoweringOperation));
+        l_end->type=LOWER_LABEL;
         l_end->label_name=strdup(end_label);
-        append_tacky_inst(inst_list,l_end);
+        qbe_emit_operation(function,l_end);
 
         return dst;
 
     }
     else if (e->type==EXP_COMPOUND_ASSIGN){
-        TackyLvalue lv=gen_tacky_lvalue(e->compound.lvalue,inst_list);
-        TackyVal *rhs_val=gen_tacky_exp(e->compound.rvalue,inst_list);
+        LoweredLvalue lv=lower_lvalue(e->compound.lvalue,function);
+        LoweredValue *rhs_val=lower_expression(e->compound.rvalue,function);
 
         //the type checker converted the rvalue to the type the operation runs in
         Type *lhs_type=e->compound.lvalue->exp_type;
         Type *op_type=e->compound.rvalue->exp_type;
-        TackyVal *lhs_val=emit_lvalue_load(lv,lhs_type,inst_list);
+        LoweredValue *lhs_val=emit_lvalue_load(lv,lhs_type,function);
 
         Type *calculation_type=is_pointer(lhs_type) ? lhs_type : op_type;
-        TackyVal *left=is_pointer(lhs_type) ? lhs_val : emit_tacky_cast(inst_list,lhs_val,lhs_type,op_type);
-        TackyVal *tmp=emit_tacky_binary(inst_list,e->compound.op,left,rhs_val,calculation_type,op_type,calculation_type);
-        return emit_lvalue_store(lv,emit_tacky_cast(inst_list,tmp,calculation_type,lhs_type),inst_list);
+        LoweredValue *left=is_pointer(lhs_type) ? lhs_val : lower_cast(function,lhs_val,lhs_type,op_type);
+        LoweredValue *tmp=lower_binary(function,e->compound.op,left,rhs_val,calculation_type,op_type,calculation_type);
+        return emit_lvalue_store(lv,lower_cast(function,tmp,calculation_type,lhs_type),function);
     }
     //  ++ / --
     else if (e->type==EXP_PREFIX_OP || e->type==EXP_POSTFIX_OP){
-        TackyLvalue lv=gen_tacky_lvalue(e->inc_dec.lvalue,inst_list);
+        LoweredLvalue lv=lower_lvalue(e->inc_dec.lvalue,function);
         Type *lhs_type=e->inc_dec.lvalue->exp_type;
-        TackyVal *lhs_val=emit_lvalue_load(lv,lhs_type,inst_list);
+        LoweredValue *lhs_val=emit_lvalue_load(lv,lhs_type,function);
         Type *op_type=integer_promotion(lhs_type);
-        TackyVal *one_val=tacky_val_constant(make_const(is_pointer(lhs_type) ? type_long() : op_type,1));
+        LoweredValue *one_val=lowered_constant(make_const(is_pointer(lhs_type) ? type_long() : op_type,1));
         BinaryOpType op=e->inc_dec.is_increment ? BINARY_ADD :BINARY_SUB;
 
-        TackyVal *old_val=NULL;
-        
+        LoweredValue *old_val=NULL;
+
         //if is a++ (postfix)，need to backup old value，because the expression want old value
         if (e->type==EXP_POSTFIX_OP){
-            old_val=make_tacky_variable(lhs_type);
-            TackyInstruction *save_old=calloc(1,sizeof(TackyInstruction));
-            save_old->type=TACKY_INST_COPY;
+            old_val=make_lowering_temp(function,lhs_type);
+            LoweringOperation *save_old=calloc(1,sizeof(LoweringOperation));
+            save_old->type=LOWER_COPY;
             save_old->src=lhs_val;
             save_old->dst=old_val;
-            append_tacky_inst(inst_list,save_old);
+            qbe_emit_operation(function,save_old);
         }
 
-        TackyVal *promoted=emit_tacky_cast(inst_list,lhs_val,lhs_type,op_type);
-        TackyVal *tmp=emit_tacky_binary(inst_list,op,promoted,one_val,op_type,is_pointer(lhs_type) ? type_long() : op_type,op_type);
-        tmp=emit_tacky_cast(inst_list,tmp,op_type,lhs_type);
+        LoweredValue *promoted=lower_cast(function,lhs_val,lhs_type,op_type);
+        LoweredValue *tmp=lower_binary(function,op,promoted,one_val,op_type,is_pointer(lhs_type) ? type_long() : op_type,op_type);
+        tmp=lower_cast(function,tmp,op_type,lhs_type);
 
         //soter new value to a
-        emit_lvalue_store(lv,tmp,inst_list);
+        emit_lvalue_store(lv,tmp,function);
 
         return (e->type==EXP_POSTFIX_OP) ? old_val : tmp;
     }
     else if (e->type==EXP_VAR){
-        return tacky_val_var(e->var_name);
+        return lowered_variable(e->var_name);
     }
     else if (e->type==EXP_ASSIGN){
-        TackyLvalue lv=gen_tacky_lvalue(e->assign.lvalue,inst_list);
+        LoweredLvalue lv=lower_lvalue(e->assign.lvalue,function);
         //calculate right side value
-        TackyVal *rhs_val=gen_tacky_exp(e->assign.rvalue,inst_list);
+        LoweredValue *rhs_val=lower_expression(e->assign.rvalue,function);
 
         //the value is what was stored, and a later call may change a source variable
-        if (rhs_val->type==TACKY_VAL_VAR){
-            TackyVal *stored=make_tacky_variable(e->exp_type);
-            emit_tacky_src_dst(inst_list,TACKY_INST_COPY,rhs_val,stored);
+        if (rhs_val->type==LOWER_VALUE_VAR){
+            LoweredValue *stored=make_lowering_temp(function,e->exp_type);
+            emit_src_dst(function,LOWER_COPY,rhs_val,stored);
             rhs_val=stored;
         }
 
-        return emit_lvalue_store(lv,rhs_val,inst_list);
+        return emit_lvalue_store(lv,rhs_val,function);
     }
     else if (e->type==EXP_DEREFERENCE || e->type==EXP_SUBSCRIPT || e->type==EXP_DOT || e->type==EXP_ARROW){
-        return emit_lvalue_load(gen_tacky_lvalue(e,inst_list),e->exp_type,inst_list);
+        return emit_lvalue_load(lower_lvalue(e,function),e->exp_type,function);
     }
     else if (e->type==EXP_ADDR_OF){
-        TackyLvalue lv=gen_tacky_lvalue(e->addr_of.exp,inst_list);
+        LoweredLvalue lv=lower_lvalue(e->addr_of.exp,function);
         //&*p is p: neither operator is evaluated
         if (lv.kind==LVALUE_DEREF){
             return lv.val;
         }
 
-        TackyVal *dst=make_tacky_variable(e->exp_type);
-        TackyVal *object=lv.kind==LVALUE_PLAIN ? lv.val : tacky_val_var(lv.base);
-        emit_tacky_src_dst(inst_list,TACKY_INST_GET_ADDRESS,object,dst);
-        return lv.kind==LVALUE_SUBOBJECT ? emit_byte_offset(inst_list,dst,lv.offset,e->exp_type) : dst;
+        LoweredValue *dst=make_lowering_temp(function,e->exp_type);
+        LoweredValue *object=lv.kind==LVALUE_PLAIN ? lv.val : lowered_variable(lv.base);
+        emit_src_dst(function,LOWER_GET_ADDRESS,object,dst);
+        return lv.kind==LVALUE_SUBOBJECT ? emit_byte_offset(function,dst,lv.offset,e->exp_type) : dst;
     }
     else if (e->type==EXP_UNARY){
         //deal with inner expression first,get sorce operator
-        TackyVal *src=gen_tacky_exp(e->unary.exp,inst_list);
-        
-        //build a temporal variable for dest
-        TackyVal *dst=make_tacky_variable(e->exp_type);
+        LoweredValue *src=lower_expression(e->unary.exp,function);
 
-        //emit unary instruction and add list
-        TackyInstruction *inst=calloc(1, sizeof(TackyInstruction));
-        inst->type=TACKY_INST_UNARY;
+        //build a temporal variable for dest
+        LoweredValue *dst=make_lowering_temp(function,e->exp_type);
+
+        LoweringOperation *inst=calloc(1, sizeof(LoweringOperation));
+        inst->type=LOWER_UNARY;
         inst->unary_op=e->unary.op;
         inst->src=src;
         inst->dst=dst;
-        inst->next=NULL;
-        append_tacky_inst(inst_list,inst);
-        
+        qbe_emit_operation(function,inst);
+
         //return temporal variable，let outter layer function can use it
         return dst;
     }
@@ -6765,55 +5232,55 @@ TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
         if (e->binary.op==BINARY_LOGICAL_AND){
             char *false_label=make_label("and_false");
             char *end_label=make_label("and_end");
-            TackyVal *dst=make_tacky_variable(type_int());
+            LoweredValue *dst=make_lowering_temp(function,type_int());
 
             // calculate left exp
-            TackyVal *v1=gen_tacky_exp(e->binary.left,inst_list);
+            LoweredValue *v1=lower_expression(e->binary.left,function);
             // if v1  is zero， jump to false label
-            TackyInstruction *jz=calloc(1,sizeof(TackyInstruction));
-            jz->type=TACKY_INST_JZ;
+            LoweringOperation *jz=calloc(1,sizeof(LoweringOperation));
+            jz->type=LOWER_JZ;
             jz->src=v1;
             jz->label_name=strdup(false_label);
-            append_tacky_inst(inst_list,jz);
+            qbe_emit_operation(function,jz);
 
             //calculate right exp
-            TackyVal *v2=gen_tacky_exp(e->binary.right,inst_list);
+            LoweredValue *v2=lower_expression(e->binary.right,function);
             // if v2 is zero，jump fase label
-            TackyInstruction *jz2=calloc(1,sizeof(TackyInstruction));
-            jz2->type=TACKY_INST_JZ;
+            LoweringOperation *jz2=calloc(1,sizeof(LoweringOperation));
+            jz2->type=LOWER_JZ;
             jz2->src=v2;
             jz2->label_name=strdup(false_label);
-            append_tacky_inst(inst_list,jz2);
+            qbe_emit_operation(function,jz2);
 
             // if execute here，it's mean v1,v2 result is non-zero
-            TackyInstruction *cp1=calloc(1,sizeof(TackyInstruction));
-            cp1->type=TACKY_INST_COPY;
-            cp1->src=tacky_val_constant(make_const(type_int(),1));
+            LoweringOperation *cp1=calloc(1,sizeof(LoweringOperation));
+            cp1->type=LOWER_COPY;
+            cp1->src=lowered_constant(make_const(type_int(),1));
             cp1->dst=dst;
-            append_tacky_inst(inst_list,cp1);
-            
-            TackyInstruction *jmp=calloc(1,sizeof(TackyInstruction));
-            jmp->type=TACKY_INST_JUMP;
+            qbe_emit_operation(function,cp1);
+
+            LoweringOperation *jmp=calloc(1,sizeof(LoweringOperation));
+            jmp->type=LOWER_JUMP;
             jmp->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,jmp);
+            qbe_emit_operation(function,jmp);
 
             // false label : result setting 0
-            TackyInstruction *l_false=calloc(1,sizeof(TackyInstruction));
-            l_false->type=TACKY_INST_LABEL;
+            LoweringOperation *l_false=calloc(1,sizeof(LoweringOperation));
+            l_false->type=LOWER_LABEL;
             l_false->label_name=strdup(false_label);
-            append_tacky_inst(inst_list,l_false);
+            qbe_emit_operation(function,l_false);
 
-            TackyInstruction *cp0=calloc(1,sizeof(TackyInstruction));
-            cp0->type=TACKY_INST_COPY;
-            cp0->src=tacky_val_constant(make_const(type_int(),0));
+            LoweringOperation *cp0=calloc(1,sizeof(LoweringOperation));
+            cp0->type=LOWER_COPY;
+            cp0->src=lowered_constant(make_const(type_int(),0));
             cp0->dst=dst;
-            append_tacky_inst(inst_list,cp0);
+            qbe_emit_operation(function,cp0);
 
             //end label
-            TackyInstruction *l_end=calloc(1,sizeof(TackyInstruction));
-            l_end->type=TACKY_INST_LABEL;
+            LoweringOperation *l_end=calloc(1,sizeof(LoweringOperation));
+            l_end->type=LOWER_LABEL;
             l_end->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,l_end);
+            qbe_emit_operation(function,l_end);
 
             return dst;
         }
@@ -6822,53 +5289,53 @@ TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
         if (e->binary.op==BINARY_LOGICAL_OR){
             char *true_label=make_label("or_true");
             char *end_label=make_label("or_end");
-            TackyVal *dst=make_tacky_variable(type_int());
-            
-            TackyVal *v1=gen_tacky_exp(e->binary.left,inst_list);
+            LoweredValue *dst=make_lowering_temp(function,type_int());
+
+            LoweredValue *v1=lower_expression(e->binary.left,function);
             // if v1 not zero ，jump true label
-            TackyInstruction *jnz=calloc(1,sizeof(TackyInstruction));
-            jnz->type=TACKY_INST_JNZ;
+            LoweringOperation *jnz=calloc(1,sizeof(LoweringOperation));
+            jnz->type=LOWER_JNZ;
             jnz->src=v1;
             jnz->label_name=strdup(true_label);
-            append_tacky_inst(inst_list,jnz);
+            qbe_emit_operation(function,jnz);
 
-            TackyVal *v2=gen_tacky_exp(e->binary.right,inst_list);
+            LoweredValue *v2=lower_expression(e->binary.right,function);
             // if v2 not zero ，jump true label
-            TackyInstruction *jnz2=calloc(1,sizeof(TackyInstruction));
-            jnz2->type=TACKY_INST_JNZ;
+            LoweringOperation *jnz2=calloc(1,sizeof(LoweringOperation));
+            jnz2->type=LOWER_JNZ;
             jnz2->src=v2;
             jnz2->label_name=strdup(true_label);
-            append_tacky_inst(inst_list,jnz2);
+            qbe_emit_operation(function,jnz2);
 
             // both result all 0
-            TackyInstruction *cp0=calloc(1,sizeof(TackyInstruction));
-            cp0->type=TACKY_INST_COPY;
-            cp0->src=tacky_val_constant(make_const(type_int(),0));
+            LoweringOperation *cp0=calloc(1,sizeof(LoweringOperation));
+            cp0->type=LOWER_COPY;
+            cp0->src=lowered_constant(make_const(type_int(),0));
             cp0->dst=dst;
-            append_tacky_inst(inst_list,cp0);
+            qbe_emit_operation(function,cp0);
 
-            TackyInstruction *jmp=calloc(1,sizeof(TackyInstruction));
-            jmp->type=TACKY_INST_JUMP;
+            LoweringOperation *jmp=calloc(1,sizeof(LoweringOperation));
+            jmp->type=LOWER_JUMP;
             jmp->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,jmp);
+            qbe_emit_operation(function,jmp);
 
             //true label
-            TackyInstruction *l_true=calloc(1,sizeof(TackyInstruction));
-            l_true->type=TACKY_INST_LABEL;
+            LoweringOperation *l_true=calloc(1,sizeof(LoweringOperation));
+            l_true->type=LOWER_LABEL;
             l_true->label_name=strdup(true_label);
-            append_tacky_inst(inst_list,l_true);
+            qbe_emit_operation(function,l_true);
 
-            TackyInstruction *cp1=calloc(1,sizeof(TackyInstruction));
-            cp1->type=TACKY_INST_COPY;
-            cp1->src=tacky_val_constant(make_const(type_int(),1));
+            LoweringOperation *cp1=calloc(1,sizeof(LoweringOperation));
+            cp1->type=LOWER_COPY;
+            cp1->src=lowered_constant(make_const(type_int(),1));
             cp1->dst=dst;
-            append_tacky_inst(inst_list,cp1);
+            qbe_emit_operation(function,cp1);
 
             //end label
-            TackyInstruction *l_end=calloc(1,sizeof(TackyInstruction));
-            l_end->type=TACKY_INST_LABEL;
+            LoweringOperation *l_end=calloc(1,sizeof(LoweringOperation));
+            l_end->type=LOWER_LABEL;
             l_end->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,l_end);
+            qbe_emit_operation(function,l_end);
 
             return dst;
         }
@@ -6876,17 +5343,17 @@ TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
         //deal with normal binary or logic operator(EQ,NEQ,LT,GT,etc)
 
         //deal with left side expression，get result position v1
-        TackyVal *v1=gen_tacky_exp(e->binary.left,inst_list);
+        LoweredValue *v1=lower_expression(e->binary.left,function);
 
-        TackyVal *v2=gen_tacky_exp(e->binary.right,inst_list);
+        LoweredValue *v2=lower_expression(e->binary.right,function);
 
-        return emit_tacky_binary(inst_list,e->binary.op,v1,v2,e->binary.left->exp_type,e->binary.right->exp_type,e->exp_type);
+        return lower_binary(function,e->binary.op,v1,v2,e->binary.left->exp_type,e->binary.right->exp_type,e->exp_type);
     }
 
     return NULL;
 }
 
-// Generate TACKY IR for <statement>
+// Lower a statement to QBE IR.
 //
 // Handles:
 //   return
@@ -6894,128 +5361,128 @@ TackyVal *gen_tacky_exp(Exp *e,TackyInstruction **inst_list){
 //   if / else
 //   goto
 //   label
-void gen_tacky_statement(Statement *stmt,TackyInstruction **inst_list){
+void lower_statement(Statement *stmt,QbeFunction *function){
     if (stmt->type==STMT_RETURN){
-        TackyVal *val=stmt->exp ? gen_tacky_exp(stmt->exp,inst_list) : NULL;
-        TackyInstruction *ret=calloc(1,sizeof(TackyInstruction));
-        ret->type=TACKY_INST_RETURN;
+        LoweredValue *val=stmt->exp ? lower_expression(stmt->exp,function) : NULL;
+        LoweringOperation *ret=calloc(1,sizeof(LoweringOperation));
+        ret->type=LOWER_RETURN;
         ret->src=val;
-        append_tacky_inst(inst_list,ret);
+        qbe_emit_operation(function,ret);
     }else if (stmt->type==STMT_LABEL){
-        TackyInstruction *lab=calloc(1,sizeof(TackyInstruction));
-        lab->type=TACKY_INST_LABEL;
+        LoweringOperation *lab=calloc(1,sizeof(LoweringOperation));
+        lab->type=LOWER_LABEL;
         lab->label_name=strdup(stmt->label);
 
-        append_tacky_inst(inst_list,lab);
+        qbe_emit_operation(function,lab);
 
-        gen_tacky_statement(stmt->if_stmt.then_branch,inst_list);
+        lower_statement(stmt->if_stmt.then_branch,function);
     }
     else if (stmt->type==STMT_GOTO){
-       TackyInstruction *jmp=calloc(1,sizeof(TackyInstruction));
-       jmp->type=TACKY_INST_JUMP;
+       LoweringOperation *jmp=calloc(1,sizeof(LoweringOperation));
+       jmp->type=LOWER_JUMP;
        jmp->label_name=strdup(stmt->label);
-       
-       append_tacky_inst(inst_list,jmp);
+
+       qbe_emit_operation(function,jmp);
     }
     else if (stmt->type==STMT_EXPRESSION){
         if (stmt->exp){
-            gen_tacky_exp(stmt->exp,inst_list);
-        } 
+            lower_expression(stmt->exp,function);
+        }
     }
     else if (stmt->type==STMT_IF){
-        TackyVal *cond=gen_tacky_exp(stmt->if_stmt.condition,inst_list);
+        LoweredValue *cond=lower_expression(stmt->if_stmt.condition,function);
         char *end_label=make_label("if_end");
 
         if (stmt->if_stmt.else_branch){
             //have else branch condition
             char *else_label=make_label("if_else");
-            
+
             //JumpIfZero(cond,else_label)
-            TackyInstruction *jz=calloc(1,sizeof(TackyInstruction));
-            jz->type=TACKY_INST_JZ;
+            LoweringOperation *jz=calloc(1,sizeof(LoweringOperation));
+            jz->type=LOWER_JZ;
             jz->src=cond;
             jz->label_name=strdup(else_label);
-            append_tacky_inst(inst_list,jz);
+            qbe_emit_operation(function,jz);
 
             // execute then section
-            gen_tacky_statement(stmt->if_stmt.then_branch,inst_list);
+            lower_statement(stmt->if_stmt.then_branch,function);
 
             //jump(end_label)(execute then，and skip else section)
-            TackyInstruction *jmp=calloc(1,sizeof(TackyInstruction));
-            jmp->type=TACKY_INST_JUMP;
+            LoweringOperation *jmp=calloc(1,sizeof(LoweringOperation));
+            jmp->type=LOWER_JUMP;
             jmp->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,jmp);
+            qbe_emit_operation(function,jmp);
 
             //label(else_label)
-            TackyInstruction *l_else=calloc(1,sizeof(TackyInstruction));
-            l_else->type=TACKY_INST_LABEL;
+            LoweringOperation *l_else=calloc(1,sizeof(LoweringOperation));
+            l_else->type=LOWER_LABEL;
             l_else->label_name=strdup(else_label);
-            append_tacky_inst(inst_list,l_else);
+            qbe_emit_operation(function,l_else);
 
-            gen_tacky_statement(stmt->if_stmt.else_branch,inst_list);
-        
+            lower_statement(stmt->if_stmt.else_branch,function);
+
         }else{
             //no else branch situation，condition if it's false just jump to end_label
             //JumpIfZero(cond,else_label)
-            TackyInstruction *jz=calloc(1,sizeof(TackyInstruction));
-            jz->type=TACKY_INST_JZ;
+            LoweringOperation *jz=calloc(1,sizeof(LoweringOperation));
+            jz->type=LOWER_JZ;
             jz->src=cond;
             jz->label_name=strdup(end_label);
-            append_tacky_inst(inst_list,jz);
+            qbe_emit_operation(function,jz);
 
             //execute then section
-            gen_tacky_statement(stmt->if_stmt.then_branch,inst_list);
+            lower_statement(stmt->if_stmt.then_branch,function);
         }
 
         //label(end_label)
-        TackyInstruction *l_end=calloc(1,sizeof(TackyInstruction));
-        l_end->type=TACKY_INST_LABEL;
+        LoweringOperation *l_end=calloc(1,sizeof(LoweringOperation));
+        l_end->type=LOWER_LABEL;
         l_end->label_name=strdup(end_label);
-        append_tacky_inst(inst_list,l_end);
+        qbe_emit_operation(function,l_end);
     }
     else if(stmt->type==STMT_COMPOUND){
-        gen_tacky_block_items(stmt->block_items,stmt->block_count,inst_list);
+        lower_block_items(stmt->block_items,stmt->block_count,function);
     }
     else if (stmt->type==STMT_NULL){
         return;
     }
     else if (stmt->type==STMT_BREAK){
         char *break_label=make_loop_target("break",stmt->loop_label);
-        emit_tacky_jump(inst_list,break_label);
+        lower_jump(function,break_label);
     }
     else if (stmt->type==STMT_CONTINUE){
         char *continue_label=make_loop_target("continue",stmt->loop_label);
-        emit_tacky_jump(inst_list,continue_label);
+        lower_jump(function,continue_label);
     }
     else if (stmt->type==STMT_WHILE){
         char *continue_label=make_loop_target("continue",stmt->loop_label);
         char *break_label=make_loop_target("break",stmt->loop_label);
 
-        emit_tacky_label(inst_list,continue_label);
-        
-        TackyVal *cond=gen_tacky_exp(stmt->while_stmt.condition,inst_list);
-        emit_tacky_jz(inst_list,cond,break_label);
+        lower_label(function,continue_label);
 
-        gen_tacky_statement(stmt->while_stmt.body,inst_list);
+        LoweredValue *cond=lower_expression(stmt->while_stmt.condition,function);
+        lower_jz(function,cond,break_label);
 
-        emit_tacky_jump(inst_list,continue_label);
-        emit_tacky_label(inst_list,break_label);
+        lower_statement(stmt->while_stmt.body,function);
+
+        lower_jump(function,continue_label);
+        lower_label(function,break_label);
     }
     else if (stmt->type==STMT_DO_WHILE){
         char *start_label=make_loop_target("start",stmt->loop_label);
         char *continue_label=make_loop_target("continue",stmt->loop_label);
         char *break_label=make_loop_target("break",stmt->loop_label);
 
-        emit_tacky_label(inst_list,start_label);
+        lower_label(function,start_label);
 
-        gen_tacky_statement(stmt->do_while_stmt.body,inst_list);
+        lower_statement(stmt->do_while_stmt.body,function);
 
-        emit_tacky_label(inst_list,continue_label);
+        lower_label(function,continue_label);
 
-        TackyVal *cond=gen_tacky_exp(stmt->do_while_stmt.condition,inst_list);
-        emit_tacky_jnz(inst_list,cond,start_label);
+        LoweredValue *cond=lower_expression(stmt->do_while_stmt.condition,function);
+        lower_jnz(function,cond,start_label);
 
-        emit_tacky_label(inst_list,break_label);
+        lower_label(function,break_label);
 
     }
     else if (stmt->type==STMT_FOR){
@@ -7023,33 +5490,33 @@ void gen_tacky_statement(Statement *stmt,TackyInstruction **inst_list){
         char *continue_label=make_loop_target("continue",stmt->loop_label);
         char *break_label=make_loop_target("break",stmt->loop_label);
 
-        gen_tacky_for_init(stmt->for_stmt.init,inst_list);
+        lower_for_init(stmt->for_stmt.init,function);
 
-        emit_tacky_label(inst_list,start_label);
+        lower_label(function,start_label);
 
         if (stmt->for_stmt.condition){
-            TackyVal *cond=gen_tacky_exp(stmt->for_stmt.condition,inst_list);
-            emit_tacky_jz(inst_list,cond,break_label);
+            LoweredValue *cond=lower_expression(stmt->for_stmt.condition,function);
+            lower_jz(function,cond,break_label);
         }
 
-        gen_tacky_statement(stmt->for_stmt.body,inst_list);
+        lower_statement(stmt->for_stmt.body,function);
 
-        emit_tacky_label(inst_list,continue_label);
+        lower_label(function,continue_label);
 
         if (stmt->for_stmt.post){
-            (void)gen_tacky_exp(stmt->for_stmt.post,inst_list);
+            (void)lower_expression(stmt->for_stmt.post,function);
         }
 
-        emit_tacky_jump(inst_list,start_label);
-        emit_tacky_label(inst_list,break_label);
+        lower_jump(function,start_label);
+        lower_label(function,break_label);
     }
     else if (stmt->type==STMT_SWITCH){
         char *break_label=make_loop_target("break",stmt->loop_label);
-        
-        TackyVal *control=gen_tacky_exp(stmt->switch_stmt.control,inst_list);
+
+        LoweredValue *control=lower_expression(stmt->switch_stmt.control,function);
 
         emit_switch_dispatch(
-            inst_list,
+            function,
             control,
             stmt->switch_stmt.control->exp_type,
             stmt->switch_stmt.cases,
@@ -7057,393 +5524,92 @@ void gen_tacky_statement(Statement *stmt,TackyInstruction **inst_list){
             break_label
         );
 
-        gen_tacky_statement(stmt->switch_stmt.body,inst_list);
+        lower_statement(stmt->switch_stmt.body,function);
 
-        emit_tacky_label(inst_list,break_label);
+        lower_label(function,break_label);
     }
     else if (stmt->type==STMT_CASE){
-        emit_tacky_label(inst_list,stmt->case_stmt.case_label);
-        gen_tacky_statement(stmt->case_stmt.body,inst_list);
+        lower_label(function,stmt->case_stmt.case_label);
+        lower_statement(stmt->case_stmt.body,function);
     }
     else if (stmt->type==STMT_DEFAULT){
-        emit_tacky_label(inst_list,stmt->default_stmt.default_label);
-        gen_tacky_statement(stmt->default_stmt.body,inst_list);
+        lower_label(function,stmt->default_stmt.default_label);
+        lower_statement(stmt->default_stmt.body,function);
     }
 }
 
 static void emit_switch_dispatch(
-    TackyInstruction **inst_list,
-    TackyVal *control,
+    QbeFunction *function,
+    LoweredValue *control,
     Type *control_type,
     SwitchCaseInfo *cases,
     const char *default_label,
     const char *break_label
 ){
     for(SwitchCaseInfo *c=cases;c;c=c->next){
-        TackyVal *is_match=make_tacky_variable(type_int());
-        
-        TackyInstruction *cmp=calloc(1,sizeof(TackyInstruction));
-        cmp->type=TACKY_INST_BINARY;
+        LoweredValue *is_match=make_lowering_temp(function,type_int());
+
+        LoweringOperation *cmp=calloc(1,sizeof(LoweringOperation));
+        cmp->type=LOWER_BINARY;
         cmp->binary_op=BINARY_EQ;
         cmp->src=control;
-        cmp->src2=tacky_val_constant(make_const(control_type,c->value));
+        cmp->src2=lowered_constant(make_const(control_type,c->value));
         cmp->dst=is_match;
-        append_tacky_inst(inst_list,cmp);
+        qbe_emit_operation(function,cmp);
 
-        emit_tacky_jnz(inst_list,is_match,c->label);
-        
+        lower_jnz(function,is_match,c->label);
+
     }
 
     if (default_label){
-        emit_tacky_jump(inst_list,default_label);
+        lower_jump(function,default_label);
     }else{
-        emit_tacky_jump(inst_list,break_label);
+        lower_jump(function,break_label);
     }
 }
 
-static void gen_tacky_initializer(Initializer *init,char *name,int offset,int aggregate,TackyInstruction **list){
+static void lower_initializer(Initializer *init,char *name,int offset,int aggregate,QbeFunction *function){
     if (!init->compound && init->type->kind==TYPE_ARRAY && init->exp->type==EXP_STRING){
         ByteString bytes=init->exp->string.bytes;
         for (unsigned long i=0;i<init->type->count;i++){
             long value=i<(unsigned long)bytes.length ? (unsigned char)bytes.data[i] : 0;
-            TackyInstruction *copy=calloc(1,sizeof(TackyInstruction));
-            copy->type=TACKY_INST_COPY_TO_OFFSET; copy->offset=offset+(int)i;
-            copy->src=tacky_val_constant(make_const(init->type->referenced,value));
-            copy->dst=tacky_val_var(name); append_tacky_inst(list,copy);
+            LoweringOperation *copy=calloc(1,sizeof(LoweringOperation));
+            copy->type=LOWER_COPY_TO_OFFSET; copy->offset=offset+(int)i;
+            copy->src=lowered_constant(make_const(init->type->referenced,value));
+            copy->dst=lowered_variable(name); qbe_emit_operation(function,copy);
         }
     }else if (init->compound && init->type->kind==TYPE_STRUCTURE){
         StructEntry *entry=complete_struct_entry(init->type);
-        for (int i=0;i<init->count;i++) gen_tacky_initializer(init->items[i],name,offset+entry->members[i].offset,1,list);
+        for (int i=0;i<init->count;i++) lower_initializer(init->items[i],name,offset+entry->members[i].offset,1,function);
     }else if (init->compound){
         int step=type_size(init->type->referenced);
-        for (int i=0;i<init->count;i++) gen_tacky_initializer(init->items[i],name,offset+i*step,1,list);
+        for (int i=0;i<init->count;i++) lower_initializer(init->items[i],name,offset+i*step,1,function);
     }else{
-        TackyVal *src=gen_tacky_exp(init->exp,list);
-        TackyInstruction *copy=calloc(1,sizeof(TackyInstruction));
-        copy->type=aggregate ? TACKY_INST_COPY_TO_OFFSET : TACKY_INST_COPY;
-        copy->src=src; copy->dst=tacky_val_var(name); copy->offset=offset; append_tacky_inst(list,copy);
+        LoweredValue *src=lower_expression(init->exp,function);
+        LoweringOperation *copy=calloc(1,sizeof(LoweringOperation));
+        copy->type=aggregate ? LOWER_COPY_TO_OFFSET : LOWER_COPY;
+        copy->src=src; copy->dst=lowered_variable(name); copy->offset=offset; qbe_emit_operation(function,copy);
     }
 }
 
-void gen_tacky_decl(VariableDeclaration *decl,TackyInstruction **inst_list){
-    if (decl && decl->storage_class==STORAGE_NONE && decl->init) gen_tacky_initializer(decl->init,decl->name,0,decl->init->compound || decl->var_type->kind==TYPE_ARRAY,inst_list);
+void lower_declaration(VariableDeclaration *decl,QbeFunction *function){
+    if (decl && decl->storage_class==STORAGE_NONE && decl->init) lower_initializer(decl->init,decl->name,0,decl->init->compound || decl->var_type->kind==TYPE_ARRAY,function);
 }
 
-void gen_tacky_block_items(BlockItem **items,int count,TackyInstruction **inst_list){
+static void lower_block_items(BlockItem **items,int count,QbeFunction *function){
     for (int i=0;i<count;i++){
         BlockItem *bi=items[i];
         if (bi->type==BI_STMT){
-            gen_tacky_statement(bi->stmt,inst_list);
+            lower_statement(bi->stmt,function);
         }else if (bi->type==BI_DECL){
             if (bi->decl->type==DECL_VAR){
-                gen_tacky_decl(bi->decl->var,inst_list);
+                lower_declaration(bi->decl->var,function);
             }else{
                 continue;
             }
         }
     }
 }
-
-TackyFunction *generate_tacky_function(Function *fn,Symbol *symbols) {
-    if (!fn || !fn->has_body) {
-        return NULL;
-    }
-
-    TackyFunction *t_fn= calloc(1,sizeof(TackyFunction));
-
-    t_fn->name = strdup(fn->name);
-
-    Symbol *entry=symbol_find(symbols,fn->name);
-    if (!entry || entry->attr_type!=SYMBOL_ATTR_FUNCTION) {
-        fprintf(stderr,"TACKY Error: missing function symbol '%s'\n",fn->name);
-        exit(1);
-    }
-
-    t_fn->global = entry->global;
-    t_fn->param_count = fn->param_count;
-    t_fn->instructions = NULL;
-
-    //copy function paramters
-
-    if (fn->param_count > 0){
-        t_fn->params = calloc(
-            (size_t)fn->param_count,
-            sizeof(char*)
-        );
-
-        if (!t_fn->params) {
-            perror("calloc TACKY parameters fail");
-            exit(1);
-        }
-
-        for(int i=0;i<fn->param_count;i++) {
-            t_fn->params[i] = strdup(fn->params[i]);
-        }
-    }
-    else{
-        t_fn->params = NULL;
-    }
-
-    gen_tacky_block_items(
-        fn->body,
-        fn->body_count,
-        &t_fn->instructions
-    );
-
-    //Add return(0) in the end of function
-    TackyInstruction *final_inst = calloc(1,sizeof(TackyInstruction));
-
-    final_inst->type = TACKY_INST_RETURN;
-    final_inst->src = tacky_val_constant(make_const(type_int(),0));
-
-    append_tacky_inst(
-        &t_fn->instructions,
-        final_inst
-    );
-
-    return t_fn;
-}
-
-static void append_tacky_top_level(
-    TackyProgram *program,
-    TackyTopLevel *top_level
-){
-    TackyTopLevel **new_items=realloc(
-        program->top_levels,
-        sizeof(TackyTopLevel*)*(size_t)(program->top_level_count+1)
-    );
-
-    if (!new_items) {
-        perror("realloc TACKY top levels");
-        exit(1);
-    }
-
-    program->top_levels=new_items;
-    program->top_levels[program->top_level_count++]=top_level;
-}
-
-static void append_tacky_function(
-    TackyProgram *program,
-    TackyFunction *function
-){
-    TackyTopLevel *top_level=calloc(1,sizeof(TackyTopLevel));
-    if (!top_level) {
-        perror("calloc TACKY function top level");
-        exit(1);
-    }
-
-    top_level->type=TACKY_TOP_FUNCTION;
-    top_level->function=function;
-    append_tacky_top_level(program,top_level);
-}
-
-static void append_tacky_static_variable(
-    TackyProgram *program,
-    const char *name,
-    int global,
-    Type *type,
-    StaticInitList init,
-    int constant
-){
-    TackyStaticVariable *variable=calloc(1,sizeof(TackyStaticVariable));
-    if (!variable) {
-        perror("calloc TACKY static variable");
-        exit(1);
-    }
-
-    variable->name=strdup(name);
-    variable->global=global;
-    variable->type=type;
-    variable->init=init;
-
-    TackyTopLevel *top_level=calloc(1,sizeof(TackyTopLevel));
-    if (!top_level) {
-        perror("calloc TACKY static top level");
-        exit(1);
-    }
-
-    top_level->type=constant ? TACKY_TOP_STATIC_CONSTANT : TACKY_TOP_STATIC_VARIABLE;
-    top_level->static_variable=variable;
-    append_tacky_top_level(program,top_level);
-}
-
-static void convert_symbols_to_tacky(
-    Symbol *symbols,
-    TackyProgram *program
-){
-    for (Symbol *entry=symbols;entry;entry=entry->next) {
-        if (entry->attr_type!=SYMBOL_ATTR_STATIC && entry->attr_type!=SYMBOL_ATTR_CONSTANT) {
-            continue;
-        }
-
-        if (entry->init.type==INITIAL_NONE) {
-            continue;
-        }
-
-        StaticInitList init;
-        if (entry->init.type==INITIAL_VALUE) {
-            init=entry->init.value;
-        }
-        else {
-            init=zero_static_list(entry->type);
-        }
-
-        append_tacky_static_variable(
-            program,
-            entry->name,
-            entry->global,
-            entry->type,
-            init,
-            entry->attr_type==SYMBOL_ATTR_CONSTANT
-        );
-    }
-}
-
-TackyProgram *generate_tacky(Program *prog,Symbol **symbols){
-    if (!prog){
-        return NULL;
-    }
-
-    tacky_symbols=symbols;
-
-    TackyProgram *t_prog=calloc(1,sizeof(TackyProgram));
-    if (!t_prog){
-        perror("calloc TackyProgram");
-        exit(1);
-    }
-
-    for (int i=0;i<prog->declaration_count;i++){
-        Declaration *decl=prog->declarations[i];
-
-        if (decl->type!=DECL_FUN){
-            continue;
-        }
-
-        Function *fn=decl->fun;
-
-        if (!fn || !fn->has_body){
-            continue;
-        }
-
-        TackyFunction *t_fn=generate_tacky_function(fn,*symbols);
-        if (!t_fn){
-            continue;
-        }
-
-        append_tacky_function(t_prog,t_fn);
-    }
-
-    convert_symbols_to_tacky(*symbols,t_prog);
-
-    return t_prog;
-}
-
-
-static const char *reg_name_64(AsmReg reg){
-    static const char *names[]={
-        "%rax","%rcx","%rdx","%rdi","%rsi",
-        "%r8","%r9","%r10","%r11","%rsp","%rbp"
-    };
-    return names[reg];
-}
-
-static const char *reg_name_32(AsmReg reg){
-    static const char *names[]={
-        "%eax","%ecx","%edx","%edi","%esi",
-        "%r8d","%r9d","%r10d","%r11d","%esp","%ebp"
-    };
-    return names[reg];
-}
-
-static const char *reg_name_8(AsmReg reg){
-    static const char *names[]={
-        "%al","%cl","%dl","%dil","%sil",
-        "%r8b","%r9b","%r10b","%r11b","%spl","%bpl"
-    };
-    return names[reg];
-}
-
-#ifdef __APPLE__
-#define SYMBOL_PREFIX "_"
-#else
-#define SYMBOL_PREFIX ""
-#endif
-
-//backend symbols of the program being emitted, to tell constants from variables
-static AsmSymbol *emit_symbols=NULL;
-
-static void emit_data_op(AsmOperand op,FILE *out){
-    AsmSymbol *entry=asm_symbol_find(emit_symbols,op.data_name);
-    fprintf(out,entry && entry->is_constant ? ".L%s" : SYMBOL_PREFIX "%s",op.data_name);
-    if (op.data_offset) fprintf(out,"%+d",op.data_offset);
-    fprintf(out,"(%%rip)");
-}
-
-static const char *xmm_name(AsmReg reg){
-    static const char *names[]={
-        "%xmm0","%xmm1","%xmm2","%xmm3",
-        "%xmm4","%xmm5","%xmm6","%xmm7",
-        "%xmm14","%xmm15"
-    };
-    return names[reg-REG_XMM0];
-}
-
-//register names depend on operand size; 1 byte is for SetCC
-static void emit_sized_op(AsmOperand op,int bytes,FILE *out){
-    if (op.type==AS_IMM){
-        fprintf(out,"$%ld",op.imm);
-    }
-    else if (op.type==AS_REG && op.reg>=REG_XMM0){
-        fprintf(out,"%s",xmm_name(op.reg));
-    }
-    else if (op.type==AS_REG){
-        const char *name=bytes==8 ? reg_name_64(op.reg)
-                        : bytes==4 ? reg_name_32(op.reg)
-                        : reg_name_8(op.reg);
-        fprintf(out,"%s",name);
-    }
-    //an address is 8 bytes whatever the operand size
-    else if (op.type==AS_MEMORY){
-        fprintf(out,"%d(%s)",op.memory.offset,reg_name_64(op.memory.base));
-    }
-    else if (op.type==AS_INDEXED){
-        fprintf(out,"(%s,%s,%d)",reg_name_64(op.indexed.base),reg_name_64(op.indexed.index),op.indexed.scale);
-    }
-    else if (op.type==AS_DATA){
-        emit_data_op(op,out);
-    }
-    else{
-        fprintf(stderr,"Emitter Error: unresolved operand\n");
-        exit(1);
-    }
-}
-
-void emit_op(AsmOperand op,AsmType t,FILE *out){
-    emit_sized_op(op,t==ASM_BYTE ? 1 : t==ASM_LONGWORD ? 4 : 8,out);
-}
-
-static char type_suffix(AsmType t){
-    return t==ASM_BYTE ? 'b' : t==ASM_QUADWORD ? 'q' : 'l';
-}
-
-const char *cond_to_str(CondCode c){
-    switch (c){
-        case COND_E: return "e";
-        case COND_NE: return "ne";
-        case COND_G: return "g";
-        case COND_GE: return "ge";
-        case COND_L: return "l";
-        case COND_LE: return "le";
-        case COND_A: return "a";
-        case COND_AE: return "ae";
-        case COND_B: return "b";
-        case COND_BE: return "be";
-        case COND_P: return "p";
-        case COND_NP: return "np";
-        default: return "";
-    }
-}
-
 
 static char *make_loop_target(const char *kind,const char *loop_id){
     size_t len=strlen(kind)+1+strlen(loop_id)+1;
@@ -7452,363 +5618,46 @@ static char *make_loop_target(const char *kind,const char *loop_id){
     return name;
 }
 
-static void emit_tacky_label(TackyInstruction **inst_list,const char *label){
-    TackyInstruction *inst=calloc(1,sizeof(TackyInstruction));
-    inst->type=TACKY_INST_LABEL;
+static void lower_label(QbeFunction *function,const char *label){
+    LoweringOperation *inst=calloc(1,sizeof(LoweringOperation));
+    inst->type=LOWER_LABEL;
     inst->label_name=strdup(label);
-    append_tacky_inst(inst_list,inst);
+    qbe_emit_operation(function,inst);
 }
 
-static void emit_tacky_jump(TackyInstruction **inst_list,const char *label){
-    TackyInstruction *inst=calloc(1,sizeof(TackyInstruction));
-    inst->type=TACKY_INST_JUMP;
+static void lower_jump(QbeFunction *function,const char *label){
+    LoweringOperation *inst=calloc(1,sizeof(LoweringOperation));
+    inst->type=LOWER_JUMP;
     inst->label_name=strdup(label);
-    append_tacky_inst(inst_list,inst);
+    qbe_emit_operation(function,inst);
 }
 
-static void emit_tacky_jz(TackyInstruction **inst_list,TackyVal *cond,const char *label){
-    TackyInstruction *inst=calloc(1,sizeof(TackyInstruction));
-    inst->type=TACKY_INST_JZ;
+static void lower_jz(QbeFunction *function,LoweredValue *cond,const char *label){
+    LoweringOperation *inst=calloc(1,sizeof(LoweringOperation));
+    inst->type=LOWER_JZ;
     inst->src=cond;
     inst->label_name=strdup(label);
-    append_tacky_inst(inst_list,inst);
+    qbe_emit_operation(function,inst);
 }
 
-static void emit_tacky_jnz(TackyInstruction **inst_list,TackyVal *cond,const char *label){
-    TackyInstruction *inst=calloc(1,sizeof(TackyInstruction));
-    inst->type=TACKY_INST_JNZ;
+static void lower_jnz(QbeFunction *function,LoweredValue *cond,const char *label){
+    LoweringOperation *inst=calloc(1,sizeof(LoweringOperation));
+    inst->type=LOWER_JNZ;
     inst->src=cond;
     inst->label_name=strdup(label);
-    append_tacky_inst(inst_list,inst);
+    qbe_emit_operation(function,inst);
 }
 
-static void gen_tacky_for_init(ForInit *init,TackyInstruction **inst_list){
+static void lower_for_init(ForInit *init,QbeFunction *function){
     if (!init) return;
 
     if (init->type==FOR_INIT_DECL){
-        gen_tacky_decl(init->decl,inst_list);
+        lower_declaration(init->decl,function);
     }else{
         if (init->exp){
-            (void)gen_tacky_exp(init->exp,inst_list);
+            (void)lower_expression(init->exp,function);
         }
     }
-}
-
-static void emit_call_target(
-    AsmProg *asmp,
-    const char *name,
-    FILE *out
-){
-#ifdef __APPLE__
-    (void)asmp;
-    fprintf(out,"_%s",name);
-#else
-    fprintf(out,"%s",name);
-
-    AsmSymbol *entry=asm_symbol_find(asmp->symbols,name);
-    if (!entry || !entry->defined){
-        fprintf(out,"@PLT");
-    }
-#endif
-}
-
-static void emit_instruction(
-    AsmProg *asmp,
-    AsmInst *curr,
-    FILE *out
-){
-    AsmType t=curr->asm_type;
-    char suffix=type_suffix(t);
-
-    switch (curr->type){
-        case AS_PUSH:
-            fprintf(out,"    pushq   ");
-            emit_op(curr->src,ASM_QUADWORD,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_CALL:
-            fprintf(out,"    call    ");
-            emit_call_target(asmp,curr->label,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_MOV:
-            if (t==ASM_DOUBLE){
-                fprintf(out,"    movsd   ");
-            }else{
-                fprintf(out,"    mov%c    ",suffix);
-            }
-            emit_op(curr->src,t,out);
-            fprintf(out,", ");
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_MOVSX:
-        case AS_MOVZX:
-            fprintf(out,"    mov%c%c%c  ",curr->type==AS_MOVSX ? 's' : 'z',type_suffix(curr->src_type),suffix);
-            emit_op(curr->src,curr->src_type,out);
-            fprintf(out,", "); emit_op(curr->dst,t,out); fprintf(out,"\n");
-            break;
-
-        case AS_NEG:
-            fprintf(out,"    neg%c    ",suffix);
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_NOT:
-            fprintf(out,"    not%c    ",suffix);
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_RET:
-            fprintf(out,"    movq    %%rbp, %%rsp\n");
-            fprintf(out,"    popq    %%rbp\n");
-            fprintf(out,"    ret\n");
-            break;
-
-        case AS_BINARY:{
-            const char *op_str=NULL;
-
-            if (t==ASM_DOUBLE){
-                switch (curr->binary_op){
-                    case BINARY_ADD: op_str="addsd"; break;
-                    case BINARY_SUB: op_str="subsd"; break;
-                    case BINARY_MULT: op_str="mulsd"; break;
-                    case BINARY_DIV: op_str="divsd"; break;
-                    case BINARY_BITWISE_XOR: op_str="xorpd"; break;
-                    default:
-                        fprintf(stderr,"Emitter Error: unsupported double operator\n");
-                        exit(1);
-                }
-                fprintf(out,"    %-8s",op_str);
-                emit_op(curr->src,t,out);
-                fprintf(out,", ");
-                emit_op(curr->dst,t,out);
-                fprintf(out,"\n");
-                break;
-            }
-
-            switch (curr->binary_op){
-                case BINARY_ADD:
-                    op_str="add";
-                    break;
-                case BINARY_SUB:
-                    op_str="sub";
-                    break;
-                case BINARY_MULT:
-                    op_str="imul";
-                    break;
-                case BINARY_BITWISE_AND:
-                    op_str="and";
-                    break;
-                case BINARY_BITWISE_OR:
-                    op_str="or";
-                    break;
-                case BINARY_BITWISE_XOR:
-                    op_str="xor";
-                    break;
-                case BINARY_LSHIFT:
-                    op_str="sal";
-                    break;
-                case BINARY_RSHIFT:
-                    op_str="sar";
-                    break;
-                case BINARY_SHR:
-                    op_str="shr";
-                    break;
-                default:
-                    fprintf(stderr,"Emitter Error: unsupported binary operator\n");
-                    exit(1);
-            }
-
-            fprintf(out,"    %s%c    ",op_str,suffix);
-
-            if (is_shift_op(curr->binary_op)){
-                if (curr->src.type==AS_IMM){
-                    emit_op(curr->src,t,out);
-                }else{
-                    fprintf(out,"%%cl");
-                }
-            }else{
-                emit_op(curr->src,t,out);
-            }
-
-            fprintf(out,", ");
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-        }
-
-        case AS_IDIV:
-        case AS_DIV:
-            fprintf(out,curr->type==AS_IDIV ? "    idiv%c   " : "    div%c    ",suffix);
-            emit_op(curr->src,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_CDQ:
-            fprintf(out,t==ASM_QUADWORD ? "    cqo\n" : "    cdq\n");
-            break;
-
-        case AS_CMP:
-            if (t==ASM_DOUBLE){
-                fprintf(out,"    comisd  ");
-            }else{
-                fprintf(out,"    cmp%c    ",suffix);
-            }
-            emit_op(curr->src,t,out);
-            fprintf(out,", ");
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_CVTSI2SD:
-            fprintf(out,"    cvtsi2sd%c ",suffix);
-            emit_op(curr->src,t,out);
-            fprintf(out,", ");
-            emit_op(curr->dst,ASM_DOUBLE,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_CVTTSD2SI:
-            fprintf(out,"    cvttsd2si%c ",suffix);
-            emit_op(curr->src,ASM_DOUBLE,out);
-            fprintf(out,", ");
-            emit_op(curr->dst,t,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_JMP:
-            fprintf(out,"    jmp     .L%s\n",curr->label);
-            break;
-
-        case AS_JMP_CC:
-            fprintf(
-                out,
-                "    j%s     .L%s\n",
-                cond_to_str(curr->cond),
-                curr->label
-            );
-            break;
-
-        case AS_SET_CC:
-            fprintf(out,"    set%s   ",cond_to_str(curr->cond));
-            emit_sized_op(curr->dst,1,out);
-            fprintf(out,"\n");
-            break;
-
-        case AS_LABEL:
-            fprintf(out,".L%s:\n",curr->label);
-            break;
-
-        case AS_LEA:
-            fprintf(out,"    leaq    ");
-            emit_op(curr->src,ASM_QUADWORD,out);
-            fprintf(out,", ");
-            emit_op(curr->dst,ASM_QUADWORD,out);
-            fprintf(out,"\n");
-            break;
-    }
-}
-
-static void emit_function(
-    AsmProg *asmp,
-    AsmFunc *fn,
-    FILE *out
-){
-    if (fn->global){
-        fprintf(out,".globl " SYMBOL_PREFIX "%s\n",fn->name);
-    }
-    fprintf(out,".text\n" SYMBOL_PREFIX "%s:\n",fn->name);
-
-    fprintf(out,"    pushq   %%rbp\n");
-    fprintf(out,"    movq    %%rsp, %%rbp\n");
-
-    for (AsmInst *curr=fn->instructions;
-         curr!=NULL;
-         curr=curr->next){
-        emit_instruction(asmp,curr,out);
-    }
-
-    fprintf(out,"\n");
-}
-
-static long double_bits(double d){
-    long bits;
-    memcpy(&bits,&d,sizeof(bits));
-    return bits;
-}
-
-static void emit_static_init(StaticInit value,FILE *out){
-    switch (value.type){
-        case INIT_ZERO: fprintf(out,"    .zero %ld\n",value.value); break;
-        case INIT_DOUBLE: fprintf(out,"    .quad %ld\n",double_bits(value.dvalue)); break;
-        case INIT_CHAR: case INIT_UCHAR: fprintf(out,"    .byte %ld\n",value.value); break;
-        case INIT_LONG: case INIT_ULONG: fprintf(out,"    .quad %ld\n",value.value); break;
-        case INIT_INT: case INIT_UINT: fprintf(out,"    .long %ld\n",value.value); break;
-        case INIT_POINTER: fprintf(out,"    .quad .L%s\n",value.pointer_name); break;
-        case INIT_STRING:
-            fprintf(out,"    %s \"",value.string.null_terminated ? ".asciz" : ".ascii");
-            for (int i=0;i<value.string.bytes.length;i++) fprintf(out,"\\%03o",(unsigned char)value.string.bytes.data[i]);
-            fprintf(out,"\"\n"); break;
-    }
-}
-
-static void emit_static_variable(AsmStaticVariable *var,FILE *out){
-    if (var->global){
-        fprintf(out,".globl " SYMBOL_PREFIX "%s\n",var->name);
-    }
-
-    int all_zero=1;
-    for (int i=0;i<var->init.count;i++) if (var->init.items[i].type!=INIT_ZERO) all_zero=0;
-    fprintf(out,"%s\n.balign %d\n" SYMBOL_PREFIX "%s:\n",all_zero ? ".bss" : ".data",var->alignment,var->name);
-    for (int i=0;i<var->init.count;i++) emit_static_init(var->init.items[i],out);
-    fprintf(out,"\n");
-}
-
-static void emit_static_constant(AsmStaticConstant *c,FILE *out){
-#ifdef __APPLE__
-    const char *section=c->init.type==INIT_STRING ? ".cstring" : c->alignment==16 ? ".literal16" : ".literal8";
-    fprintf(out,"%s\n.balign %d\n.L%s:\n",section,c->alignment,c->name);
-    emit_static_init(c->init,out);
-    //the linker expects 16-byte-aligned literals to be 16 bytes long
-    if (c->init.type==INIT_DOUBLE && c->alignment==16) fprintf(out,"    .quad 0\n");
-#else
-    fprintf(out,".section .rodata\n.balign %d\n.L%s:\n",c->alignment,c->name);
-    emit_static_init(c->init,out);
-#endif
-    fprintf(out,"\n");
-}
-
-void emit_asm_new(AsmProg *asmp,FILE *out){
-    if (!asmp || !out){
-        return;
-    }
-
-    emit_symbols=asmp->symbols;
-
-    for (int i=0;i<asmp->top_level_count;i++){
-        AsmTopLevel *top_level=asmp->top_levels[i];
-        switch (top_level->type){
-            case ASM_TOP_FUNCTION:
-                emit_function(asmp,top_level->function,out);
-                break;
-            case ASM_TOP_STATIC_VARIABLE:
-                emit_static_variable(top_level->static_variable,out);
-                break;
-            case ASM_TOP_STATIC_CONSTANT:
-                emit_static_constant(top_level->static_constant,out);
-                break;
-        }
-    }
-
-#ifndef __APPLE__
-    fprintf(out,".section .note.GNU-stack,\"\",@progbits\n");
-#endif
 }
 
 char *read_file(const char *filename){
@@ -7833,32 +5682,36 @@ char *read_file(const char *filename){
     return buffer;
 }
 
+#include "compiler_driver.inc"
+
 int main(int argc,char *argv[]){
     char *input_path=NULL;
-    int stage=6;
+    enum { STAGE_LEX, STAGE_PARSE, STAGE_VALIDATE, STAGE_IR, STAGE_CODEGEN, STAGE_RUN };
+    int stage=STAGE_RUN;
     int s_flag=0;
     int c_flag=0;
-    char libs[256]="";
+    char *libs[argc];
+    int lib_count=0;
 
     for(int i=1;i<argc;i++){
         if (strcmp(argv[i],"--lex")==0){
-            stage=1;
+            stage=STAGE_LEX;
             continue;
         }
         else if (strcmp(argv[i],"--parse")==0){
-            stage=2;
+            stage=STAGE_PARSE;
             continue;
         }
         else if (strcmp(argv[i], "--validate") == 0) {
-            stage = 3;
+            stage=STAGE_VALIDATE;
             continue;
         }
-        else if (strcmp(argv[i],"--tacky")==0){
-            stage=4;
+        else if (strcmp(argv[i],"--qbe")==0 || strcmp(argv[i],"--tacky")==0){
+            stage=STAGE_IR;
             continue;
         }
         else if (strcmp(argv[i],"--codegen")==0){
-            stage=5;
+            stage=STAGE_CODEGEN;
             continue;
         }
         else if (strcmp(argv[i],"-S")==0){
@@ -7870,12 +5723,7 @@ int main(int argc,char *argv[]){
             continue;
         }
         else if (strncmp(argv[i],"-l",2)==0){
-            if (strlen(libs)+strlen(argv[i])+2 > sizeof(libs)){
-                fprintf(stderr,"Error: too many libraries\n");
-                return 1;
-            }
-            strcat(libs," ");
-            strcat(libs,argv[i]);
+            libs[lib_count++]=argv[i];
             continue;
         }
         else if (argv[i][0]!='-'){
@@ -7884,7 +5732,7 @@ int main(int argc,char *argv[]){
     }
 
     if (!input_path ){
-        fprintf(stderr, "Usage: %s <input_file> [--lex]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--lex|--parse|--validate|--qbe|--codegen|-S|-c] file.c [-lLIB]\n", argv[0]);
         return 1;
     }
 
@@ -7897,13 +5745,13 @@ int main(int argc,char *argv[]){
 
     //lex
     lex(input,input_path);
-    if (stage==1){
+    if (stage==STAGE_LEX){
         return 0;
     }
 
     //parse
     Program *prog = parse_program();
-    if (stage==2){
+    if (stage==STAGE_PARSE){
         return 0;
     }
 
@@ -7916,85 +5764,18 @@ int main(int argc,char *argv[]){
     Symbol *symbols=typecheck_program(prog);
     collect_program_switch_cases(prog);
 
-    if (stage==3){ //--validate
+    if (stage==STAGE_VALIDATE){ //--validate
         return 0;
     }
 
-    //TACKY Generation
-    TackyProgram *tacky_prog=generate_tacky(prog,&symbols);
-    if (stage==4){
-        return 0;
-    }
-
-    //codegen
-    AsmProg *asmp=tacky_to_asm(tacky_prog,symbols);
-    fix_and_allocate(asmp);
-    if (stage==5){
-        return 0;
-    }
-
-
-    //emit Asm to .s file
-    char asm_path[256];
-    strncpy(asm_path, input_path, sizeof(asm_path) - 1);
-    asm_path[sizeof(asm_path) - 1] = '\0';
-    char *dot = strrchr(asm_path, '.');
-    if (dot) strcpy(dot, ".s"); else strcat(asm_path, ".s");
-
-    FILE *out=fopen(asm_path,"w");
-    if (!out) {perror("faile to open asm file"); return 1;}
-    emit_asm_new(asmp,out);
-    fclose(out);
-
-    
-    if (stage < 5){
-        remove(asm_path);
-        return 0;
-    }
-
-    if (s_flag){
-        return 0;
-    }
-
-    char cmd[1024];
-
-    if (c_flag){
-        char obj_path[256];
-        strncpy(obj_path, input_path, sizeof(obj_path) - 1);
-        obj_path[sizeof(obj_path) - 1] = '\0';
-
-        dot = strrchr(obj_path, '.');
-        if (dot){
-            strcpy(dot, ".o");
-        }else{
-            strcat(obj_path, ".o");
+    if (stage==STAGE_IR){
+        emit_qbe_program(stdout,prog,&symbols);
+        if (fflush(stdout)!=0 || ferror(stdout)){
+            perror("stdout");
+            return 1;
         }
-
-        snprintf(
-            cmd,
-            sizeof(cmd),
-            "gcc -c %s -o %s",
-            asm_path,
-            obj_path
-        );
-
-        int res=system(cmd);
-        remove(asm_path);
-        return res==0 ? 0 : 1;
+        return 0;
     }
 
-    char out_path[256];
-    strncpy(out_path, input_path, sizeof(out_path) - 1);
-    out_path[sizeof(out_path) - 1] = '\0';
-    dot = strrchr(out_path, '.');
-    if (dot) {
-        *dot = '\0';
-    }
-
-    snprintf(cmd, sizeof(cmd), "gcc %s -o %s%s", asm_path, out_path, libs);
-    int res = system(cmd);
-
-    remove(asm_path);
-
-    return res==0 ? 0 : 1;
+    return compile_qbe(prog,&symbols,input_path,stage==STAGE_CODEGEN,s_flag,c_flag,libs,lib_count);
 }
