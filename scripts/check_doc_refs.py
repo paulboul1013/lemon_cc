@@ -5,8 +5,9 @@ Checks every Markdown file an agent or reader starts from (root *.md and docs/*.
   * relative Markdown links and backticked repo paths must exist;
   * backticked commit hashes must resolve in git;
   * backticked snake_case or UPPER_CASE identifiers under a heading that mentions
-    lemon_cc must appear in main.c (book pseudocode elsewhere is not checked, and
-    neither are generated label names such as loop_0).
+    lemon_cc must appear in main.c. Book pseudocode is not checked: names the same
+    note also uses outside its lemon_cc sections (a deviation table citing the
+    book's exp_result), generated label names such as loop_0, and other sections.
 """
 from pathlib import Path
 import re
@@ -28,11 +29,32 @@ def commit_exists(sha):
                           capture_output=True).returncode == 0
 
 
+def book_words(lines):
+    """Backticked words a note uses outside its lemon_cc sections: the book's names."""
+    words, lemon_level, fenced = set(), None, False
+    for line in lines:
+        if line.startswith('```'):
+            fenced = not fenced
+            continue
+        heading = None if fenced else HEADING.match(line)
+        if heading:
+            depth = len(heading.group(1))
+            if lemon_level is not None and depth <= lemon_level:
+                lemon_level = None
+            if lemon_level is None and 'lemon_cc' in heading.group(2):
+                lemon_level = depth
+        elif lemon_level is None:
+            words.update(re.findall(r'\w+', ' '.join(TICK.findall(line))))
+    return words
+
+
 def check(md, source_words):
     errors = []
+    lines = md.read_text(encoding='utf-8').splitlines()
+    known = source_words | book_words(lines)
     lemon_level = None  # heading depth of the enclosing lemon_cc section, if any
     fenced = False
-    for n, line in enumerate(md.read_text(encoding='utf-8').splitlines(), 1):
+    for n, line in enumerate(lines, 1):
         if line.startswith('```'):
             fenced = not fenced
             continue
@@ -55,7 +77,7 @@ def check(md, source_words):
                 errors.append(f'{where}: path `{token}` does not exist; point at the real file or delete the sentence')
             elif HASH.match(token) and not commit_exists(token):
                 errors.append(f'{where}: commit `{token}` is not in git history; cite a reachable commit or drop it')
-            elif lemon_level is not None and IDENT.match(token) and not GENERATED.search(token) and token not in source_words:
+            elif lemon_level is not None and IDENT.match(token) and not GENERATED.search(token) and token not in known:
                 errors.append(f'{where}: `{token}` is described as lemon_cc code but main.c has no such name; '
                               'rename it to the current identifier or move it out of the lemon_cc section')
     return errors
