@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail when the docs name a file, commit or lemon_cc identifier that no longer exists.
 
-Checks every Markdown file an agent or reader starts from (root *.md and docs/*.md):
+Checks every Markdown file an agent or reader starts from (root *.md and any docs/*.md):
   * relative Markdown links and backticked repo paths must exist, unless git ignores
     them (local config such as docs/agents/plumb.md exists only in the main checkout);
   * backticked commit hashes must resolve in git;
