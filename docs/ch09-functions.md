@@ -537,27 +537,14 @@ int main(void) {
 
 ---
 
-## 11. lemon_cc 對應
+## 11. lemon_cc 和書不同的地方
 
-| 階段 | main.c |
-| :--- | :--- |
-| Lexer | `TOK_COMMA` |
-| Parser | `parse_declaration`（identifier 後面看到 `(` 就交給 `parse_function_rest`）、`parse_param_list`、`parse_argument_list`、`parse_factor`（identifier 後接 `(` 建 `EXP_FUNCTION_CALL`）、`parse_program` |
-| Identifier resolution | `IdentifierMap`（`has_linkage`；scope 欄位仍叫 `from_current_block`）、`resolve_function_declaration`、`resolve_local_name`（參數）、`resolve_block_items`（擋巢狀定義）、`resolve_expression`（`EXP_FUNCTION_CALL`）、`resolve_program` |
-| Type checking | `typecheck_function_declaration`、`typecheck_expression`（`EXP_FUNCTION_CALL`、`EXP_VAR`）、`symbol_find` / `symbol_add_function` / `symbol_add_local`、`typecheck_program` |
-| TACKY | `TACKY_INST_FUN_CALL`；`generate_tacky` 跳過沒有 body 的函式；`gen_tacky_exp` 依序算引數再發 FunCall |
-| Assembly | `ARG_REGISTERS`、`convert_tacky_function`（參數複製）、`convert_function_call`、`replace_pseudos`（每個函式的 stack 大小取整到 16） |
-| Emission | `emit_call_target`（macOS 加 `_`；Linux 查後端符號表的 `defined`，沒定義就加 `@PLT`）、`reg_name_64` / `reg_name_32` / `reg_name_8` |
-| Driver | `-c` → `gcc -c <asm> -o <name>.o` |
-
-和書不同的地方（多半是第十、十一章的改動）：
+多半是第十、十一章的改動：
 
 * 型別已經是 `TYPE_FUNCTION` 帶參數型別和回傳型別（第 11 章），不只是參數數量。
 * 已沒有 `AllocateStack` / `DeallocateStack`，改用 `Binary(Sub/Add, Quadword, Imm, Reg(SP))`，輸出成 `subq` / `addq ..., %rsp`（第 11 章）。
 * stack 大小取整到 16 是在 `replace_pseudos` 算好存進 `fn->stack_size`，fix-up（`fix_and_allocate_function`）只負責插入 `subq`。
 * push stack 引數時，Imm、Reg 或 Quadword 直接 push；Longword 記憶體運算元先搬進 EAX 再 push RAX（第 11 章）。
-
-相關 commit：`2e0a5ae`（parser）、`5b6ece8`（type checker 與 identifier resolution）、`8191f06` / `b7980cf` / `bfca55c` / `676a063` / `98ad370`（TACKY）、`51cc39f`（轉組語）、`acb706e`（emission 與 `-c`）。
 
 ---
 

@@ -364,9 +364,7 @@ p:
 
 ---
 
-## 9. 本章範圍與 lemon_cc 的後續改動
-
-### 9.1 本書這一章的範圍
+## 9. 本書這一章的範圍
 
 | 功能 | 處理方式 |
 |---|---|
@@ -380,22 +378,6 @@ p:
 | 寬字元、寬字串、UTF-8 字面值 | 不支援 |
 | `const` qualifier、完整標準函式庫標頭 | 尚未實作 |
 | `sizeof`、`void` 型別 | 第 17 章 |
-
-### 9.2 接到目前專案時要改哪些地方
-
-以下是依現有第 15 章架構整理的實作方向，不是已完成的改動清單：
-
-| 階段 | 要延伸的內容 |
-|---|---|
-| Lexer | char 關鍵字、兩種 literal token、引號與跳脫驗證 |
-| 型別與 parser | 三種字元型別、String expression、字元常數解碼、相鄰字串合併 |
-| Type checker | 整數提升、String lvalue、陣列初始化特例、字元指標相容性 |
-| 符號表與 static 初始值 | CharInit、UCharInit、StringInit、PointerInit、ConstantAttr |
-| TACKY | 字串複製、字串取址、StaticConstant、頂層定義生成順序 |
-| Assembly generation | Byte、雙寬度延伸指令、double 轉換、byte 堆疊配置與 fix-up |
-| Code emission | byte suffix、資料指令、字串跳脫、唯讀區段與常數標籤 |
-
-書中另外提醒窄字元參數在跨編譯器呼叫時的延伸慣例差異。這是原書 2024 年的互通性說明；本專案實作時仍需對目標工具鏈做呼叫與回傳測試。
 
 ---
 
@@ -425,22 +407,13 @@ abc
 
 在本書的 ASCII 目標上，回傳值為 `120 - 97 = 23`。a 的內容改變，p 指向的字串沒有變；兩個 char 值在相減前先提升成 int。
 
-此例已在建立視覺化頁面時用系統 GCC 驗證，並非 lemon_cc 的 ch16 測試結果。本書因未支援 const 與完整標頭，會自行宣告 `int puts(char *s);`；該宣告與標準函式庫的 `int puts(const char *s);` 不完全相容。
+此例已用系統 GCC 驗證。本書因未支援 const 與完整標頭，會自行宣告 `int puts(char *s);`；該宣告與標準函式庫的 `int puts(const char *s);` 不完全相容。
 
 ---
 
 ## 11. 實作後的驗證重點
 
-書附測試工具提供下列分階段命令。它們是 ch16 實作完成後的驗收入口，目前尚未宣稱通過：
-
-```sh
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16 --stage lex
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16 --stage parse
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16 --stage validate
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16 --stage tacky
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16 --stage codegen
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 16
-```
+`make booktest CHAPTER=16` 跑書附測試（第 1–16 章，含 extra credit），`make test` 跑本專案的補充回歸測試。
 
 特別核對這些跨階段條件：
 

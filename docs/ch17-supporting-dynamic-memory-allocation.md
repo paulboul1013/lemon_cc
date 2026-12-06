@@ -499,9 +499,7 @@ Assembly AST 沒有變，後端只有兩處小改動：
 
 ---
 
-## 10. 本章範圍與 lemon_cc 的後續改動
-
-### 10.1 本書這一章的範圍
+## 10. 本書這一章的範圍
 
 | 功能 | 處理方式 |
 |---|---|
@@ -515,18 +513,6 @@ Assembly AST 沒有變，後端只有兩處小改動：
 | `size_t` 型別別名 | 不支援，改用 `unsigned long` |
 | Variable-length array 的 `sizeof` | 不支援 VLA，忽略 |
 | Structure 與 incomplete structure type | 第 18 章 |
-
-### 10.2 接到目前專案時要改哪些地方
-
-以下是依現有第 16 章架構整理的實作方向，不是已完成的改動清單：
-
-| 階段 | 要延伸的內容 |
-|---|---|
-| Lexer | `sizeof` 關鍵字 |
-| 型別與 parser | `Void` 型別、`void` specifier 組合檢查、`<type-name>`、`<cast-exp>` 分層、`SizeOf` / `SizeOfT`、可省略的 return 運算式、`(void)` 參數列多看一個 token |
-| Type checker | `void *` 隱式轉換、return 與回傳型別配對、`is_scalar`、`is_complete`、`validate_type_specifier`、void 變數 / 參數 / 解參考限制、void 條件運算式、收緊算術與比較運算元、`sizeof` 型別檢查 |
-| TACKY | `Return(val?)`、`FunCall(..., dst?)`、cast 成 void、void 條件運算式、`sizeof` 轉成 `ConstULong` |
-| Assembly generation | 沒有值的 `Ret`、省略呼叫後的 `Mov` |
 
 ---
 
@@ -571,15 +557,7 @@ int main(void) {
 
 ## 12. 實作後的驗證重點
 
-書附測試工具提供下列分階段命令。它們是 ch17 實作完成後的驗收入口，目前尚未宣稱通過：
-
-```sh
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 17 --stage lex
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 17 --stage parse
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 17 --stage validate
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 17 --stage tacky
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 17
-```
+`make booktest CHAPTER=17` 跑書附測試（第 1–17 章，含 extra credit），`make test` 跑本專案的補充回歸測試。
 
 測試目錄的分工：
 

@@ -13,7 +13,7 @@
 
 本章最難的部分在後端：structure 要先切成 **eightbyte**，每塊分到 INTEGER、SSE 或 MEMORY 類別，再決定走一般暫存器、XMM 暫存器還是記憶體。
 
-> 本篇依原書第 18 章、印刷頁 485–554 整理。lemon_cc 已實作本章與 union extra credit，實作時與書上不同的地方見第 12.3 節。
+> 本篇依原書第 18 章、印刷頁 485–554 整理。lemon_cc 已實作本章與 union extra credit，實作時與書上不同的地方見第 12.2 節。
 
 ---
 
@@ -832,22 +832,7 @@ asm_symtab_entry = ObjEntry(assembly_type, bool is_static, bool is_constant)
 | bit-field、designated initializer、`float` | 不支援 |
 | union | extra credit（`--union`） |
 
-### 12.2 接到目前專案時要改哪些地方
-
-以下是依第 17 章架構整理的實作方向，實作時大致照這個表進行：
-
-| 階段 | 要延伸的內容 |
-|---|---|
-| Lexer | `struct` 關鍵字；`.` 後面接非數字才是 `.` token；`->` |
-| AST 與 parser | `StructDecl`、`Structure(tag)` 型別、`Dot` / `Arrow`、`<postfix-op>` 跟 `[]` 合併、拒絕成員的函式 declarator |
-| Identifier resolution | 獨立的 structure tag map（`IdentifierMap` 之外另開一張）、`resolve_type`、`resolve_structure_declaration`、scope 複製 |
-| Type checker | 全域 type table；`type_size`、`type_alignment`、`is_scalar`、`is_complete` 支援 `Structure`；`typecheck_and_convert` 擋 incomplete structure；`is_lvalue` 加 `Dot` / `Arrow`；條件運算式比對 tag；`zero_initializer` 與 compound initializer 支援 structure |
-| Static initializer | `flatten_static_initializer` 要依成員 offset 插入 `ZeroInit` padding |
-| TACKY | `CopyFromOffset`；`TackyLvalue` 目前只分 plain 與 deref，要加 `SubObject(base, offset)`；`Dot` / `Arrow` 與 compound initializer 的 offset 累加 |
-| Assembly generation | `ByteArray` 支援 structure；`copy_bytes`；`classify_structure`、`get_eightbyte_type`、`classify_return_value`；`classify_parameters`、`convert_function_call`、參數設定、`Return` 支援 eightbyte 與隱藏的 RDI |
-| Assembly AST 與輸出 | `AS_DATA` 加 offset；`Shl`、`ShrTwoOp`；backend symbol table 的 `return_on_stack`；pseudo replacement 保留 `-8(%rbp)` |
-
-### 12.3 lemon_cc 實作與書上的差異
+### 12.2 lemon_cc 實作與書上的差異
 
 | 項目 | 書上 | lemon_cc |
 |---|---|---|
@@ -916,17 +901,7 @@ lemon_cc 沒有前處理器，會略過 `#include <...>`，所以本例自行宣
 
 ## 14. 實作後的驗證重點
 
-書附測試工具的分階段命令：
-
-```sh
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --stage lex
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --stage parse
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --stage validate
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --stage tacky
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --stage codegen
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18
-~/writing-a-c-compiler-tests/test_compiler ./main --chapter 18 --union   # extra credit
-```
+`make booktest CHAPTER=18` 跑書附測試（第 1–18 章，含 extra credit 與 union），`make test` 跑本專案的補充回歸測試。
 
 | 目錄 | 內容 |
 |---|---|
@@ -949,7 +924,7 @@ lemon_cc 沒有前處理器，會略過 `#include <...>`，所以本例自行宣
 - 巢狀 `a.b.c` 只產生一條 `CopyFromOffset`。
 - 參數暫存器剩不夠時整個 structure 推堆疊，後面的純量參數仍用剩下的暫存器。
 - 走記憶體回傳的函式：caller 用 `lea` 放 RDI，參數從 RSI 開始；callee 存 `-8(%rbp)`，回傳時把位址放進 RAX。
-- 3、5、6、7 bytes 的 eightbyte 用 `shl` / `shr` 一次搬一個 byte，不讀超過結尾。
+- 3、5、6、7 bytes 的 eightbyte 不讀超過結尾，由 `test_irregular_eightbyte_is_not_read_past_the_end_of_the_object` 檢查。
 
 ---
 

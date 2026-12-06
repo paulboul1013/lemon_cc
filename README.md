@@ -2,7 +2,7 @@
 
 照 Nora Sandler《Writing a C Compiler》一章一章用 C 寫的 C 編譯器。
 
-目前完成第二部分（第一到十八章）：最後一章加入 `struct`、`union`、`.` 與 `->`，並依 System V 呼叫慣例傳遞與回傳 structure，可與 GCC 編譯的程式互相呼叫。實作與書上不同的地方見 [ch18 筆記第 12.3 節](docs/ch18-structures.md)。前處理只支援 `#include "file"`，其他指令一律略過。
+目前完成第二部分（第一到十八章）：最後一章加入 `struct`、`union`、`.` 與 `->`，並依 System V 呼叫慣例傳遞與回傳 structure，可與 GCC 編譯的程式互相呼叫。實作與書上不同的地方見 [ch18 筆記第 12.2 節](docs/ch18-structures.md)。前處理只支援 `#include "file"`，其他指令一律略過。
 
 ## 建置與使用
 
@@ -11,10 +11,8 @@ make
 ./main file.c        # 在 file.c 旁產生執行檔 file
 ./main -S file.c     # 只輸出組語 file.s
 ./main --lex|--parse|--validate|--tacky|--codegen file.c   # 只跑到某個階段
-python3 tests/ch15_regressions.py ./main  # 第十五章補充回歸測試
-python3 tests/ch16_regressions.py ./main  # 第十六章補充回歸與 GCC 呼叫互通測試
-python3 tests/ch17_regressions.py ./main  # 第十七章 void、void 指標與 sizeof 回歸測試
-python3 tests/ch18_regressions.py ./main  # 第十八章 structure、union 與 GCC 傳值互通測試
+make test            # 文件引用檢查與第十五到十八章補充回歸測試（含 GCC 互通）
+make booktest        # 書附測試第一到十八章，需先 clone 到 ~/writing-a-c-compiler-tests
 ```
 
 ## 各章筆記

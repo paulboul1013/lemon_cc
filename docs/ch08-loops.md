@@ -382,27 +382,11 @@ Label(break_label)
 
 ---
 
-## 8. lemon_cc 對應
-
-| 階段 | 函式 / 結構 |
-| :--- | :--- |
-| Lexer | `TOK_DO`、`TOK_WHILE`、`TOK_FOR`、`TOK_BREAK`、`TOK_CONTINUE`、`TOK_SWITCH`、`TOK_CASE`、`TOK_DEFAULT` |
-| AST | `STMT_WHILE` / `STMT_DO_WHILE` / `STMT_FOR` / `STMT_BREAK` / `STMT_CONTINUE` / `STMT_SWITCH` / `STMT_CASE` / `STMT_DEFAULT`、`ForInit`、`Statement.loop_label`、`SwitchCaseInfo` |
-| Parser | `parse_optional_exp`、`parse_for_init`、`parse_while_statement`、`parse_do_while_statement`、`parse_for_statement`、`parse_switch_statement`、`parse_case_statement`、`parse_default_statement` |
-| Variable resolution | `resolve_statement`、`resolve_for_init`、`copy_identifier_map` |
-| Loop labeling | `label_statement`、`label_block_items`（由 `validate_program_pass` 呼叫） |
-| Case 收集 | `collect_program_switch_cases`、`collect_switch_cases_statement`、`eval_const_expr`、`switch_case_exists`、`add_switch_case` |
-| TACKY | `gen_tacky_statement`、`gen_tacky_for_init`、`make_loop_target`、`emit_switch_dispatch` |
-
-相關 commit：迴圈是 `6f7fb16`、`32aed18`、`0096749`、`7282e3a`；switch 從 `72d98c6` 到 `81e90f1`，之後有修正 `baf4c24`（switch parsing 與 case 收集的 bug）和 `f9e1926`（case label 依節點型別折疊）。
-
----
-
-## 9. 一句話總結
+## 8. 一句話總結
 
 > 第八章的本質，是在 parser 和 TACKY 之間多一個 loop labeling pass，讓每個 break / continue 知道自己屬於哪個迴圈；有了這個 ID，三種迴圈和 break / continue 都只是現有 Label 與 Jump 指令的排列。
 
-## 10. 速記重點
+## 9. 速記重點
 
 ```text
 lexer    -> do while for break continue

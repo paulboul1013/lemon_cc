@@ -390,20 +390,9 @@ reg     += BP
 
 ---
 
-## 9. 對 lemon_cc 的影響（實作前的盤點）
+## 9. lemon_cc 和書上的差異
 
-以下是對照目前 `main.c` 的觀察，供實作時參考：
-
-| 項目 | 目前的狀態 | 需要的改變 |
-|---|---|---|
-| Lexer | `&` 已是 `TOK_BITWISE_AND`，`*` 是 `TOK_MULT` | 不用改，parser 在一元位置把它們當成 `&`/`*` |
-| 型別 | `Type` 已有 `params`/`ret`（函式用） | 加 `TYPE_POINTER` 和 `referenced` 欄位；`type_equal` 要遞迴比較 |
-| 宣告解析 | `parse_type_and_storage_class` 之後直接讀 identifier | 改成 declarator 中間結構 + `process_declarator`；參數也要用 declarator |
-| lvalue 檢查 | 在 identifier resolution（`resolve_expression` 裡的 `Invalid lvalue ...`），只接受 `EXP_VAR` | 搬到 type checker，接受 `Var` 和 `Dereference` |
-| TACKY | `gen_tacky_exp` 回傳 `TackyVal *`；compound assign 和 `++`/`--` 直接用 `lvalue->var_name` | 新增 `gen_tacky_lvalue`（見下方「和書上的差異」）；compound/`++` 要支援 `*p += 1`，而且左邊**只能求值一次**（測試 `eval_compound_lhs_once`） |
-| 組語運算元 | `AS_STACK` + `stack_offset` | 換成 `Memory(reg, offset)`，加 `REG_BP` |
-
-**和書上的差異**（lemon_cc 實際的做法）：
+lemon_cc 實際的做法：
 
 - **`exp_result`**：`gen_tacky_exp` 維持回傳轉換後的值，只有 lvalue 走 `gen_tacky_lvalue`，回傳 `TackyLvalue`（`LVALUE_DEREF` 對應 `DereferencedPointer`）。原本的呼叫點都不用改；代價是 `*p;` 這種敘述會多一個 `Load`。
 - **賦值的值**：§7.3 的 `PlainOperand(obj)` 回傳變數本身，但這樣 `(y = x) + bump(&y)` 會讀到 `bump` 改過的值。lemon_cc 改成回傳存入的值：右邊是變數時先 `Copy` 到暫存變數，代價是 `a = b;` 會多一次 `Copy`。全域變數從第 10 章就有這個問題（`(g = x) + set_g()`）。

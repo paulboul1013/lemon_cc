@@ -694,42 +694,14 @@ global 且為 0：
 
 ---
 
-## 15. lemon_cc 對應
+## 15. lemon_cc 和書不同的地方
 
-| 書 | main.c |
-| :--- | :--- |
-| `static` / `extern` token | `TOK_STATIC`、`TOK_EXTERN` |
-| `storage_class` | `StorageClass`：`STORAGE_NONE` / `STORAGE_STATIC` / `STORAGE_EXTERN` |
-| specifier 列表 | `is_specifier_token`、`parse_type_and_storage_class`（回傳 `ParsedSpecifiers`） |
-| 單一宣告解析 | `parse_declaration`、`parse_program`；`parse_for_init` 擋函式宣告 |
-| identifier resolution | `resolve_file_scope_variable_declaration`、`resolve_local_variable_declaration`、`resolve_function_declaration`；block scope `static` 函式在 `resolve_block_items` 擋 |
-| `identifier_attrs` | `SymbolAttrType`：`SYMBOL_ATTR_FUNCTION` / `SYMBOL_ATTR_STATIC` / `SYMBOL_ATTR_LOCAL`；`Symbol` 的 `defined`、`global`、`init` |
-| `initial_value` | `InitialValueType`：`INITIAL_TENTATIVE` / `INITIAL_VALUE` / `INITIAL_NONE` |
-| type checking | `typecheck_function_declaration`、`typecheck_file_scope_variable_declaration`、`typecheck_local_variable_declaration`；`for` 標頭的 storage class 在 `typecheck_for_init` 擋 |
-| TACKY | `generate_tacky_function` 從 symbol table 取 `global`；`gen_tacky_decl` 跳過有 storage class 的宣告；`generate_tacky` 最後呼叫 `convert_symbols_to_tacky` |
-| `Data` 運算元 | `AS_DATA`（欄位 `data_name`） |
-| pseudo 取代 | `replace_pseudos` 查後端符號表的 `is_static`（由 `build_backend_symbols` 建立） |
-| fix-up | `is_memory_operand`：`AS_STACK` 或 `AS_DATA` |
-| emission | `emit_function`、`emit_static_variable`、`emit_data_op`；`SYMBOL_PREFIX`（macOS 是 `_`） |
-
-和書上第十章版本不同的地方（lemon_cc 已做到第十一章，或刻意擴充）：
+lemon_cc 已做到第十一章，或刻意擴充：
 
 * `StaticVariable` 帶型別和 `StaticInit`，對齊用 `type_alignment` 算（4 或 8），long 輸出 `.quad` / `.zero 8`
 * 兩個平台都輸出 `.balign`
 * `eval_static_initializer` 接受 constant expression 並在編譯期折疊（commit `f9e1926`），書上只接受常數值
 * pseudo 取代查的是第十一章加入的後端符號表，不是直接查前端 symbol table；TACKY 暫存變數也登記在符號表裡，所以 `replace_pseudos` 遇到查不到的 pseudoregister 直接報錯，不像書上當成 automatic 處理
-
-相關 commit：
-
-```text
-d0a8664 Add static and extern token
-dd7046f support file-scope declarations and storage classes
-812246d implement TACKY generation for static variables
-391df4e add static variable and data operand to assembly AST
-89f5f50 replace static pseudoregisters with data operands
-21afe1f emit data/bss sections and rip-relative operands
-cd73c02 tidy static variable codegen after review
-```
 
 ---
 

@@ -429,27 +429,7 @@ a:
 
 ---
 
-## 10. lemon_cc 的改動對照
-
-下表保留從第 14 章到第 15 章的改動脈絡，對應各階段的修改位置。
-
-| 項目 | 第 14 章狀態 | 第 15 章改動 |
-|---|---|---|
-| Lexer、型別 | 有指標，沒有陣列型別與方括號 token | 新增 `[`、`]`、陣列型別，讓大小與型別相等檢查支援遞迴陣列 |
-| `parse_declarator`、`process_declarator` | 已共用一般與 abstract declarator 的流程 | 加入陣列 suffix，保留指標與括號的優先序 |
-| `parse_factor` | 已處理一元、cast、前後置遞增遞減 | 整理 primary、postfix、unary 流程，加入連續下標 |
-| 變數初始值 | 宣告直接持有 `Exp *init` | 改成可遞迴的 initializer，更新所有走訪與初始化路徑 |
-| `typecheck_expression` | 原地修改節點，回傳 `void` | 新增能替換運算式節點的 decay 流程，例如接收 `Exp **`，顯式 `&` 保留原型別 |
-| 函式型別 | 支援純量與指標參數 | 相容性檢查前調整陣列參數，禁止回傳陣列 |
-| `InitialValue`、TACKY 與組語 static variable | 各自持有單一 `StaticInit` | 改為列表並加入 `ZeroInit`，連同 tentative definition 一起更新 |
-| `TackyLvalue` | `gen_tacky_lvalue` 已區分變數與解參考 | 下標回傳相同的位置表示，沿用 load、store 與取址處理 |
-| TACKY 指令 | 有 `GET_ADDRESS`、`LOAD`、`STORE` | 加入 `AddPtr`、`CopyToOffset`，區分指標減整數與指標相減 |
-| 組語型別與運算元 | 有固定寬度 `AsmType` 與 `Memory` | 加入具大小、對齊資訊的陣列表示，以及 `PseudoMem`、`Indexed` |
-| 額外運算子 | 已有 compound assignment、`++`、`--` | 若延續 extra credit，指標 `+=`、`-=`、遞增遞減都必須按元素大小移動；左側只求值一次 |
-
-指標算術必須同時處理型別檢查與步長計算。若只放行型別而沒有計算 scale，`int *p` 的 `p + 1` 就會錯誤地只增加 1 byte。
-
-實作與書中表示法的差異：
+## 10. lemon_cc 和書中表示法的差異
 
 - 陣列型別沿用 `Type.referenced` 表示元素型別，另以 `unsigned long count` 保存維度。未使用的巨大 `extern` 陣列不配置空間，因此可以保留超過 32 位元的長度。
 - 保留純量指令使用的 `AsmType` enum。書中的 `ByteArray` 資訊改存於 `AsmSymbol` 的大小、對齊與聚合物件欄位，避免每個純量指令都必須攜帶複合型別。
@@ -460,28 +440,9 @@ a:
 
 ## 11. 驗證重點
 
-書附測試工具提供分階段執行方式：
+`make booktest CHAPTER=15` 跑書附測試（第 1–15 章，含 extra credit），`make test` 跑本專案的補充回歸測試。
 
-```sh
-./test_compiler /path/to/your_compiler --chapter 15 --stage lex
-./test_compiler /path/to/your_compiler --chapter 15 --stage parse
-./test_compiler /path/to/your_compiler --chapter 15 --stage validate
-./test_compiler /path/to/your_compiler --chapter 15 --stage tacky
-./test_compiler /path/to/your_compiler --chapter 15 --stage codegen
-./test_compiler /path/to/your_compiler --chapter 15
-./test_compiler /path/to/your_compiler --chapter 15 --extra-credit
-```
-
-本專案另有針對巨大維度、求值次數、指標複合賦值與負零的 CLI 回歸測試：
-
-```sh
-make -B
-python3 tests/ch15_regressions.py ./main
-```
-
-第 1～15 章含 extra credit 的 895 個書附測試，以及這 8 個補充回歸測試，已在本章實作提交上通過。
-
-除了章節測試，實作時特別留意這些容易漏掉的情境：
+實作時特別留意這些容易漏掉的情境：
 
 - `int *a[3]` 和 `int (*a)[3]` 得到不同型別。
 - 二維陣列、反向下標 `i[a]`，以及取址 `&a[i]`。
