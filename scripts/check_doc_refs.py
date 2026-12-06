@@ -2,7 +2,8 @@
 """Fail when the docs name a file, commit or lemon_cc identifier that no longer exists.
 
 Checks every Markdown file an agent or reader starts from (root *.md and docs/*.md):
-  * relative Markdown links and backticked repo paths must exist;
+  * relative Markdown links and backticked repo paths must exist, unless git ignores
+    them (local config such as docs/agents/plumb.md exists only in the main checkout);
   * backticked commit hashes must resolve in git;
   * backticked snake_case or UPPER_CASE identifiers under a heading that mentions
     lemon_cc must appear in main.c. Book pseudocode is not checked: names the same
@@ -48,6 +49,10 @@ def book_words(lines):
     return words
 
 
+def ignored(path):
+    return subprocess.run(['git', 'check-ignore', '-q', path], cwd=ROOT).returncode == 0
+
+
 def check(md, source_words):
     errors = []
     lines = md.read_text(encoding='utf-8').splitlines()
@@ -73,7 +78,7 @@ def check(md, source_words):
         if fenced:
             continue
         for token in TICK.findall(line):
-            if PATH.match(token) and '*' not in token and not (ROOT / token).exists():
+            if PATH.match(token) and '*' not in token and not (ROOT / token).exists() and not ignored(token):
                 errors.append(f'{where}: path `{token}` does not exist; point at the real file or delete the sentence')
             elif HASH.match(token) and not commit_exists(token):
                 errors.append(f'{where}: commit `{token}` is not in git history; cite a reachable commit or drop it')
