@@ -148,6 +148,29 @@ class Chapter18(unittest.TestCase):
             direction = ['gcc returns to lemon', 'lemon passes to gcc', 'gcc calls lemon'][(exit_code - 1) % 3]
             self.fail(f'{name}: {direction} lost data')
 
+    def test_irregular_eightbyte_is_not_read_past_the_end_of_the_object(self):
+        # The global ends exactly at a page boundary with nothing mapped after it, so
+        # loading a 3/5/6/7-byte tail with one wider mov faults instead of passing.
+        for size in (3, 5, 6, 7, 11):
+            with self.subTest(size=size):
+                struct = f'struct edge {{ char c[{size}]; }};\n'
+                lemon_path = self.write('lemon_side.c', struct + (
+                    'extern struct edge edge;\n'
+                    'int consume(struct edge s);\n'
+                    'int main(void) { return consume(edge); }\n'))
+                gcc_path = self.write('gcc_side.c', struct + (
+                    f'__attribute__((section(".edge"))) struct edge edge = {{{{{", ".join(map(str, range(1, size + 1)))}}}}};\n'
+                    'int consume(struct edge s) {\n'
+                    '    for (int i = 0; i < (int) sizeof s.c; i++) if (s.c[i] != i + 1) return 1;\n'
+                    '    return 0;\n'
+                    '}\n'))
+                result = self.run_lemon('-c', lemon_path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                binary = self.dir / 'edge'
+                subprocess.run(['gcc', '-w', '-no-pie', '-o', str(binary), str(lemon_path.with_suffix('.o')),
+                                str(gcc_path), f'-Wl,--section-start=.edge={0x20001000 - size:#x}'], check=True)
+                self.assertEqual(self.run_binary(binary).returncode, 0)
+
     def test_struct_that_does_not_fit_remaining_registers_goes_on_stack(self):
         declarations = """
             struct two_longs { long a; long b; };
