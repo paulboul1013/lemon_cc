@@ -700,7 +700,7 @@ lemon_cc 已做到第十一章，或刻意擴充：
 
 * `StaticVariable` 帶型別和 `StaticInit`，對齊用 `type_alignment` 算（4 或 8），long 輸出 `.quad` / `.zero 8`
 * 兩個平台都輸出 `.balign`
-* `eval_static_initializer` 接受 constant expression 並在編譯期折疊（commit `f9e1926`），書上只接受常數值
+* `eval_static_initializer` 接受 constant expression 並在編譯期折疊，書上只接受常數值
 * pseudo 取代查的是第十一章加入的後端符號表，不是直接查前端 symbol table；TACKY 暫存變數也登記在符號表裡，所以 `replace_pseudos` 遇到查不到的 pseudoregister 直接報錯，不像書上當成 automatic 處理
 
 ---
