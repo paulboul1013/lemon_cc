@@ -532,7 +532,7 @@ int main(void) {
 }
 ```
 
-* 測試套件的 `tests/chapter_9/valid/libraries` 有成對的 `<LIB>.c` 和 `<LIB>_client.c`，每對跑兩次：client 用我們的編譯器、library 用系統編譯器，以及反過來。這同時驗證 caller 端和 callee 端都遵守 System V。
+* 書附測試的 `chapter_9/valid/libraries` 有成對的 `<LIB>.c` 和 `<LIB>_client.c`，每對跑兩次：client 用我們的編譯器、library 用系統編譯器，以及反過來。這同時驗證 caller 端和 callee 端都遵守 System V。
 * 建議除錯順序：沒有引數的呼叫 → 本身不呼叫別人的 library 函式（驗證參數存取）→ 少於 6 個引數 → 超過 6 個引數。
 
 ---
@@ -542,7 +542,7 @@ int main(void) {
 | 階段 | main.c |
 | :--- | :--- |
 | Lexer | `TOK_COMMA` |
-| Parser | `parse_declaration`（identifier 後面看到 `(` 就交給 `parse_function_after_name`）、`parse_param_list`、`parse_argument_list`、`parse_factor`（identifier 後接 `(` 建 `EXP_FUNCTION_CALL`）、`parse_program` |
+| Parser | `parse_declaration`（identifier 後面看到 `(` 就交給 `parse_function_rest`）、`parse_param_list`、`parse_argument_list`、`parse_factor`（identifier 後接 `(` 建 `EXP_FUNCTION_CALL`）、`parse_program` |
 | Identifier resolution | `IdentifierMap`（`has_linkage`；scope 欄位仍叫 `from_current_block`）、`resolve_function_declaration`、`resolve_local_name`（參數）、`resolve_block_items`（擋巢狀定義）、`resolve_expression`（`EXP_FUNCTION_CALL`）、`resolve_program` |
 | Type checking | `typecheck_function_declaration`、`typecheck_expression`（`EXP_FUNCTION_CALL`、`EXP_VAR`）、`symbol_find` / `symbol_add_function` / `symbol_add_local`、`typecheck_program` |
 | TACKY | `TACKY_INST_FUN_CALL`；`generate_tacky` 跳過沒有 body 的函式；`gen_tacky_exp` 依序算引數再發 FunCall |

@@ -11,9 +11,7 @@
 
 本章的關鍵是區分**字元值、陣列內容與指標位址**。字元運算大多沿用既有的整數處理；字串則需要 type checker 按使用位置分流，並讓符號表、TACKY 與資料輸出階段保存常數物件。
 
-> 本篇依原書第 16 章、印刷頁 423–454 整理。目前 lemon_cc 支援到第 15 章，本篇記錄的是本章規則與實作方向，不表示 `main.c` 已完成這些功能。
->
-> 配合記憶體圖閱讀：[ch16 視覺化頁面](ch16-characters-and-strings.html)。
+> 本篇依原書第 16 章、印刷頁 423–454 整理。lemon_cc 已實作本章。
 
 ---
 
@@ -476,5 +474,3 @@ static 字串與指標    → StringInit / PointerInit
 
 - Nora Sandler，《Writing a C Compiler》第 16 章，印刷頁 423–454。
 - [第十五章：陣列與指標運算](ch15-arrays-and-pointer-arithmetic.md)，陣列轉指標、初始化與 byte offset 的先備內容。
-- [ch16 視覺化頁面](ch16-characters-and-strings.html)，同一主例的記憶體圖與編譯流程。
-- [視覺化驗證紀錄](../output/ch16-explanation/proof.md)，GCC 範例結果與 HTML 檢查範圍。

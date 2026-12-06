@@ -229,7 +229,7 @@ RBP 和 RSP 存的是 8 bytes 的記憶體位址，所以操作它們一律用 `
 ./test_compiler /path/to/your_compiler --chapter 2
 ```
 *   每個 stage 也會重跑第一章的測試。
-*   本章的 invalid 測試都在 `tests/chapter_2/invalid_parse`：lex 階段要全部成功，parse 階段要拒絕它們。
+*   本章的 invalid 測試都在 書附測試的 `chapter_2/invalid_parse`：lex 階段要全部成功，parse 階段要拒絕它們。
 *   TACKY 和 codegen 階段不會遇到 invalid 程式，因為 lexer 和 parser 已經先擋掉了。
 
 ---

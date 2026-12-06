@@ -405,7 +405,7 @@ reg     += BP
 
 **和書上的差異**（lemon_cc 實際的做法）：
 
-- **`exp_result`**：`gen_tacky_exp` 維持回傳轉換後的值，只有 lvalue 走 `gen_tacky_lvalue`，回傳 `TackyLvalue`（`is_deref` 對應 `DereferencedPointer`）。原本的呼叫點都不用改；代價是 `*p;` 這種敘述會多一個 `Load`。
+- **`exp_result`**：`gen_tacky_exp` 維持回傳轉換後的值，只有 lvalue 走 `gen_tacky_lvalue`，回傳 `TackyLvalue`（`LVALUE_DEREF` 對應 `DereferencedPointer`）。原本的呼叫點都不用改；代價是 `*p;` 這種敘述會多一個 `Load`。
 - **賦值的值**：§7.3 的 `PlainOperand(obj)` 回傳變數本身，但這樣 `(y = x) + bump(&y)` 會讀到 `bump` 改過的值。lemon_cc 改成回傳存入的值：右邊是變數時先 `Copy` 到暫存變數，代價是 `a = b;` 會多一次 `Copy`。全域變數從第 10 章就有這個問題（`(g = x) + set_g()`）。
 - **Static 初始值**：先套 `convert_by_assignment` 再折疊，所以除了 `= 0`，`= (int *)8` 也合法（gcc 同樣接受）；`= 10`、`= 0.0`、`= &a` 都是錯誤。
 - **指標的 `+`、`-`、`<`、`>`、`+=`、`++`**：第 15 章之前一律是 type error。

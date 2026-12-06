@@ -11,9 +11,7 @@
 
 本章的關鍵是兩組新分類：**complete / incomplete** 決定能否得知大小，**scalar / non-scalar** 決定能否與零比較。Type checker 要依這兩組分類，從「拒絕不合法的型別」改成「只接受合法的型別」。
 
-> 本篇依原書第 17 章、印刷頁 457–483 整理。目前 lemon_cc 支援到第 16 章，本篇記錄的是本章規則與實作方向，不表示 `main.c` 已完成這些功能。
->
-> 配合圖解閱讀：[ch17 視覺化頁面](ch17-supporting-dynamic-memory-allocation.html)。
+> 本篇依原書第 17 章、印刷頁 457–483 整理。lemon_cc 已實作本章。
 
 ---
 
@@ -567,7 +565,7 @@ int main(void) {
 | `counter` | 2 | 兩次 `bump()`，賦值 100 沒有發生 |
 | `result` | 35 | 9 + 24 + 2 |
 
-此例已用系統 GCC 13.3 以 `-std=c17 -Wall -Wextra -Werror -pedantic` 編譯，結束碼 35，見 [example-result.json](../output/ch17-explanation/example-result.json)。目前 lemon_cc（第 16 章）以 `Parse Error: invalid type specifier` 拒絕本例，這是預期中的結果。本書不支援標頭時，會自行宣告 `void *malloc(unsigned long size);` 與 `void free(void *ptr);`。
+此例已用系統 GCC 13.3 以 `-std=c17 -Wall -Wextra -Werror -pedantic` 編譯，結束碼 35。本書不支援標頭時，會自行宣告 `void *malloc(unsigned long size);` 與 `void free(void *ptr);`。
 
 ---
 
@@ -630,4 +628,3 @@ TACKY               → Return(val?)、FunCall(..., dst?)、DUMMY 運算元
 - [第十四章：指標](ch14-pointers.md)，`get_common_pointer_type`、`convert_by_assignment` 與 null pointer constant。
 - [第十五章：陣列與指標運算](ch15-arrays-and-pointer-arithmetic.md)，陣列轉指標與 `typecheck_and_convert`。
 - [第十六章：字元與字串](ch16-characters-and-strings.md)，本章所接續的型別與 static 初始值。
-- [ch17 視覺化頁面](ch17-supporting-dynamic-memory-allocation.html)，同一主例的型別分類、記憶體圖與編譯流程。
