@@ -1,7 +1,7 @@
 all: main
 
 main:main.c
-	gcc -o main main.c -Wall -Wextra
+	gcc -o main main.c -Wall -Wextra -Werror
 
 REGRESSIONS := $(wildcard tests/ch*_regressions.py)
 BOOK_TESTS ?= $(HOME)/writing-a-c-compiler-tests
